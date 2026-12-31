@@ -1,0 +1,3628 @@
+-- XENTRIX CODE SNIPER | auto code redeemer.
+
+local Config = {
+    SammyUserId = 2678001507, -- Verified group owner: SpyderSammy.
+    RequireSenderId = true,
+    AcceptBareParts = true, -- Unlabelled Sammy messages; false = explicit "code:" / "part 1:" only.
+    AcceptSentenceParts = true, -- Collect whole announcements using the native textbox cleanup.
+    MinPartLength = 1,
+    MaxCodeLength = 50, -- Native textbox limit after removing spaces/punctuation; longer parts stay visible.
+    AutoSubmitBlacklist = {"FIRE", "Sammy", "FireDragon101", "taco"}, -- Skip complete guesses; keep every collected part.
+    WebhookEnabled = false,
+    WebhookUrl = "",
+    WebhookDetail = "reward_and_code", -- Lowercase reward and code; no emojis.
+    DefaultParts = 3,
+    MaxParts = 12,
+    BlacklistedMessages = {"use code", "code is", "use code.."}, -- Control announcements, never code parts.
+    CacheSweepInterval = 2,
+    ResponseTimeout = 18,
+    SessionTimeout = 180,
+    DuplicateWindow = 0, -- Optional text-only deduplication in seconds; 0 permits identical parts without IDs.
+    MessageIdTTL = 600,
+    AttemptTTL = 600,
+    RedeemedTTL = 3600,
+    CacheLimit = 256,
+    -- Optional function(cleanText) -> part, partIndex. Source checks still apply.
+    ExtractPart = nil,
+    -- Optional function(errorText) -> "invalid", "rate", "used", "terminal", "unknown".
+    ClassifyError = nil,
+}
+
+-- Quiet preference storage; dependencies are optional executor/JSON adapters.
+function createSettingsStore(config, deps)
+    config, deps = config or {}, deps or {}
+    local path = "NightfallAutoCodeRedeemer.settings.json"
+    local maxBytes = 20 * 1024
+    local lastCanonical
+    local function finite(value)
+        return type(value) == "number" and value == value and value > -math.huge and value < math.huge
+    end
+    local maxParts = finite(config.MaxParts) and math.max(1, math.floor(config.MaxParts)) or 12
+    local defaultParts = finite(config.DefaultParts) and math.clamp(math.floor(config.DefaultParts), 1, maxParts) or math.min(3, maxParts)
+    local function options(value)
+        return type(value) == "table" and value or {}
+    end
+    local function bounded(value, minimum, maximum, fallback, integral)
+        if not finite(value) then return fallback end
+        if integral then value = math.floor(value) end
+        return math.clamp(value, minimum, maximum)
+    end
+    local function sanitize(value)
+        value = options(value)
+        local admin = options(value.adminAbuse)
+        local clean = {
+            version = 1,
+            enabled = value.enabled == true,
+            guess = value.guess == true,
+            partsMode = value.partsMode == true,
+            partsModeBeforeGuess = value.partsModeBeforeGuess == true,
+            autoMode = value.autoMode == true,
+            amount = bounded(value.amount, 1, maxParts, defaultParts, true),
+            fpsBoost = value.fpsBoost == true,
+            showBackground = value.showBackground ~= false,
+            sizeMode = (value.sizeMode == "small" or value.sizeMode == "big") and value.sizeMode or "medium",
+            adminAbuse = {
+                autoBuy = admin.autoBuy == true,
+                antiRagdoll = admin.antiRagdoll == true,
+                lockPosition = admin.lockPosition == true,
+            },
+        }
+        if type(value.manualBeforeAuto) == "table" then
+            local manual = value.manualBeforeAuto
+            clean.manualBeforeAuto = {
+                enabled = manual.enabled == true,
+                guess = manual.guess == true,
+                partsMode = manual.partsMode == true,
+                partsModeBeforeGuess = manual.partsModeBeforeGuess == true,
+            }
+        end
+        return clean
+    end
+    -- All data values are booleans/numbers; keys come only from the allowlist.
+    -- This remains stable even if the supplied JSON encoder varies key order.
+    local function canonical(value)
+        if type(value) == "string" then
+            return '"' .. value:gsub("\\", "\\\\"):gsub('"', '\\"')
+                :gsub("\n", "\\n"):gsub("\r", "\\r"):gsub("\t", "\\t") .. '"'
+        end
+        if type(value) ~= "table" then return tostring(value) end
+        local keys, result = {}, {}
+        for key in pairs(value) do table.insert(keys, key) end
+        table.sort(keys)
+        for _, key in ipairs(keys) do
+            table.insert(result, '"' .. key .. '":' .. canonical(value[key]))
+        end
+        return "{" .. table.concat(result, ",") .. "}"
+    end
+    local store = {path = path}
+    function store:sanitize(value)
+        return sanitize(value)
+    end
+    function store:load()
+        lastCanonical = nil
+        if type(deps.read) ~= "function" or type(deps.decode) ~= "function" then
+            return nil, "unavailable"
+        end
+        local ok, raw = pcall(deps.read, path)
+        if not ok then return nil, "read_failed" end
+        if raw == nil or raw == "" then return nil, "missing" end
+        if type(raw) ~= "string" or #raw > maxBytes then return nil, "invalid_file" end
+        local decoded, value = pcall(deps.decode, raw)
+        if not decoded or type(value) ~= "table" then return nil, "decode_failed" end
+        if value.version ~= 1 then return nil, "unsupported_version" end
+        local clean = sanitize(value)
+        lastCanonical = canonical(clean)
+        return clean
+    end
+    function store:save(value)
+        if type(deps.write) ~= "function" or type(deps.encode) ~= "function" then
+            return false, "unavailable"
+        end
+        local clean = sanitize(value)
+        local normalized = canonical(clean)
+        if normalized == lastCanonical then return true, "unchanged" end
+        local ok, raw = pcall(deps.encode, clean)
+        if not ok or type(raw) ~= "string" or #raw == 0 or #raw > maxBytes then
+            return false, "encode_failed"
+        end
+        local written, result = pcall(deps.write, path, raw)
+        if not written or result == false then return false, "write_failed" end
+        lastCanonical = normalized
+        return true, "saved"
+    end
+    return store
+end
+
+-- Bounded local history of trusted announcements; explicit replay uses the shared router.
+function createRetypeReplay(config, deps)
+    local replay = {alive = true, busy = false, records = {}, serial = 0, generation = 0}
+    local maxRecords = math.clamp(math.floor(tonumber(config.RetypeBufferLimit) or 32), 1, 128)
+    local ttl = math.max(1, tonumber(config.RetypeBufferTTL) or 180)
+    local maxLength = math.max(1, math.floor(tonumber(config.RetypeMessageLimit) or 1024))
+    local seen = {}
+    local function clean(value)
+        return (value:gsub("<[^>]*>", ""):gsub("&lt;", "<"):gsub("&gt;", ">")
+            :gsub("&quot;", '"'):gsub("&apos;", "'"):gsub("&amp;", "&")):match("^%s*(.-)%s*$")
+    end
+    local function marker(value)
+        local plain = clean(value):lower():gsub("[%.!,:;%s]+$", ""):gsub("%s+", " ")
+        if plain:find("%f[%a]use%s+code%f[%A]") or plain:find("%f[%a]code%s+is%f[%A]") then return "code" end
+        plain = plain:gsub("^the%s+riddle", "riddle")
+        if plain:find("%f[%w_]riddle%f[^%w_]") then return "riddle" end
+    end
+    local function prune(now)
+        local fresh = {}
+        for _, record in ipairs(replay.records) do if now - record.at <= ttl then fresh[#fresh + 1] = record end end
+        while #fresh > maxRecords do table.remove(fresh, 1) end
+        replay.records = fresh
+        seen = {}
+        for _, record in ipairs(fresh) do if record.key then seen[record.key] = record end end
+    end
+    function replay:capture(message, duration, sound, location, sender, id, remove)
+        if not self.alive or remove or location ~= "Top" or type(message) ~= "string"
+            or tonumber(sender) ~= config.SammyUserId or #message == 0 or #message > maxLength then return false end
+        local now, plain = deps.now(), clean(message)
+        prune(now)
+        local identity = id ~= nil and tostring(id) ~= "" and tostring(id) or nil
+        local key = identity and (tostring(config.SammyUserId) .. ":" .. identity .. ":" .. plain) or nil
+        if key and seen[key] then return false end
+        -- Identical no-ID text may be two legitimate code parts; retain both.
+        self.serial += 1
+        local record = {message = message, duration = type(duration) == "number" and duration or nil,
+            sender = config.SammyUserId, id = identity, key = key, plain = plain,
+            at = now, serial = self.serial, marker = marker(message)}
+        self.records[#self.records + 1] = record
+        if key then seen[key] = record end
+        prune(now)
+        return true
+    end
+    function replay:selection()
+        prune(deps.now())
+        -- Reconstruct one recent session rather than mixing old and new codes.
+        local first = 1
+        for index, record in ipairs(self.records) do
+            if record.marker then first = index
+            elseif index > 1 and record.at - self.records[index - 1].at > 8 then first = index end
+        end
+        local selected = {}
+        for index = first, #self.records do selected[#selected + 1] = self.records[index] end
+        return selected
+    end
+    function replay:run()
+        if not self.alive or self.busy then return false, "Retype Is Already Running" end
+        local blocked, reason = deps.blocked()
+        if blocked then return false, reason or "A Game Request Is Still Pending" end
+        if not deps.modeEnabled() then return false, "Turn On A Code Mode First" end
+        local selected = self:selection()
+        if #selected == 0 then return false, "No Recent Sammy Announcements" end
+        self.busy = true self.generation += 1
+        -- beginBatch must suppress candidate submissions while the complete session is rebuilt.
+        -- resetCollections must keep successful codes and the code-keyed uncertainty ledger.
+        local ok, problem = pcall(function()
+            deps.beginBatch()
+            deps.resetCollections()
+            for _, record in ipairs(selected) do
+                if not self.alive then break end
+                local syntheticId = "nightfall-retype:" .. self.generation .. ":" .. record.serial
+                deps.dispatch(record.message, record.duration, nil, "Top", record.sender, syntheticId, false)
+            end
+        end)
+        self.busy = false
+        -- endBatch releases the gate and wakes once; it must run after a routing exception too.
+        deps.endBatch(ok)
+        if not ok then return false, "Retype Failed · Please Try Again" end
+        return true, "Retyped " .. #selected .. " Recent Announcements"
+    end
+    function replay:stop() self.alive = false self.records = {} seen = {} end
+    return replay
+end
+
+local function createEngine(config, deps, saved)
+    saved = saved or {}
+    local e = {
+        alive = true, enabled = saved.enabled == true, guess = saved.guess == true,
+        partsMode = saved.partsMode == true, amount = tonumber(saved.amount) or config.DefaultParts,
+        parts = {}, partLength = 0, partsRevision = 0,
+        seenIds = {}, seenText = {}, attempts = saved.attempts or {},
+        redeemed = saved.redeemed or {}, epoch = 0,
+        pending = nil, scheduled = false, halted = false, status = "Auto Redeem Off",
+        autoMode = saved.autoMode == true, autoWaiting = false,
+        partsModeBeforeGuess = saved.partsModeBeforeGuess,
+        manualBeforeAuto = type(saved.manualBeforeAuto) == "table" and {
+            enabled = saved.manualBeforeAuto.enabled == true,
+            guess = saved.manualBeforeAuto.guess == true,
+            partsMode = saved.manualBeforeAuto.partsMode == true,
+            partsModeBeforeGuess = saved.manualBeforeAuto.partsModeBeforeGuess,
+        } or nil,
+    }
+    e.amount = math.clamp(math.floor(e.amount), 1, config.MaxParts)
+    if e.guess then e.partsMode = false end
+    local pump, sessionJob, responseJob
+    local timers, cacheSizes = {}, setmetatable({}, {__mode = "k"})
+    local nextMaintenance = 0
+    local function controlText(value)
+        return value:lower():gsub("[%.!,:;%s]+$", ""):gsub("%s+", " ")
+    end
+    local blacklist = {}
+    for _, value in ipairs(config.BlacklistedMessages or {}) do blacklist[controlText(value)] = true end
+    local function guessKey(value)
+        return value:gsub("[^A-Za-z0-9]", ""):lower()
+    end
+    local guessBlacklist = {}
+    for _, value in ipairs(config.AutoSubmitBlacklist or {}) do
+        if type(value) == "string" then
+            local key = guessKey(value)
+            if key ~= "" then guessBlacklist[key] = true end
+        end
+    end
+    local function emit(message)
+        if message then e.status = message end
+        deps.changed(e)
+    end
+    local function trim(s) return s:match("^%s*(.-)%s*$") end
+    local function clean(s)
+        if not s:find("[<&]") then return trim(s) end
+        return trim((s:gsub("<[^>]*>", ""):gsub("&lt;", "<"):gsub("&gt;", ">")
+            :gsub("&quot;", '"'):gsub("&apos;", "'"):gsub("&amp;", "&")))
+    end
+    local function prune(cache, ttl, now)
+        local count = 0
+        for key, timestamp in pairs(cache) do
+            if type(timestamp) ~= "number" or now - timestamp > ttl then cache[key] = nil
+            else count += 1 end
+        end
+        while count > config.CacheLimit do
+            local oldest, when = nil, math.huge
+            for key, timestamp in pairs(cache) do
+                if timestamp < when then oldest, when = key, timestamp end
+            end
+            if not oldest then break end
+            cache[oldest], count = nil, count - 1
+        end
+        cacheSizes[cache] = count
+    end
+    local function maintain(now)
+        if now < nextMaintenance then return end
+        nextMaintenance = now + config.CacheSweepInterval
+        prune(e.seenIds, config.MessageIdTTL, now)
+        prune(e.seenText, config.DuplicateWindow, now)
+        prune(e.attempts, config.AttemptTTL, now)
+        prune(e.redeemed, config.RedeemedTTL, now)
+    end
+    local function cached(cache, key, ttl, now)
+        local timestamp = cache[key]
+        return type(timestamp) == "number" and now - timestamp <= ttl
+    end
+    local function remember(cache, key, ttl, now)
+        if cacheSizes[cache] == nil then prune(cache, ttl, now) end
+        if cache[key] == nil then cacheSizes[cache] += 1 end
+        cache[key] = now
+        if cacheSizes[cache] > config.CacheLimit then prune(cache, ttl, now) end
+    end
+    local function cancel(job)
+        if not job then return end
+        timers[job] = nil
+        if deps.cancel then deps.cancel(job) end
+    end
+    local function later(seconds, fn)
+        local version, job = e.epoch, nil
+        local function run()
+            if job then timers[job] = nil end
+            if e.alive and e.epoch == version then fn() end
+        end
+        job = seconds <= 0 and deps.defer(run) or deps.after(seconds, run)
+        if job then timers[job] = true end
+        return job
+    end
+    local function cancelTimers()
+        for job in pairs(timers) do cancel(job) end
+        sessionJob, responseJob = nil, nil
+    end
+    local function reset(message, clearTextbox)
+        e.epoch += 1
+        cancelTimers()
+        e.parts, e.partLength, e.pending, e.scheduled, e.halted = {}, 0, nil, false, false
+        e.partsRevision += 1
+        e.lastPartAt, e.lastResponse = nil, nil
+        if clearTextbox then deps.clearTextbox() end
+        emit(message)
+    end
+    local function armAutoMode()
+        e.autoMode, e.autoWaiting, e.enabled = true, true, false
+        reset("Waiting For Sammy's Code...", true)
+    end
+    local function manualControl(restore)
+        if restore and e.autoMode and e.manualBeforeAuto then
+            local previous = e.manualBeforeAuto
+            e.enabled, e.guess, e.partsMode = previous.enabled, previous.guess, previous.partsMode
+            e.partsModeBeforeGuess = previous.partsModeBeforeGuess
+            if e.guess then e.partsMode = false end
+        end
+        e.autoMode, e.autoWaiting = false, false
+        e.manualBeforeAuto = nil
+    end
+    local function classify(message)
+        if config.ClassifyError then return config.ClassifyError(message) end
+        local s = clean(message):lower()
+        if s:find("please wait", 1, true) or s:find("cooldown", 1, true)
+            or s:find("too fast", 1, true) or s:find("try again later", 1, true) then return "rate" end
+        if s:find("invalid code", 1, true) or s:find("code is invalid", 1, true) then return "invalid" end
+        if s:find("already", 1, true) and s:find("redeem", 1, true) then return "used" end
+        if s:find("expired", 1, true) or s:find("sold out", 1, true) then return "terminal" end
+        return "unknown"
+    end
+    local function candidate()
+        local count = e.guess and #e.parts or (e.partsMode and e.amount or 1)
+        if count == 0 or #e.parts < count then return nil end
+        return table.concat(e.parts, "", 1, count), count
+    end
+    local function lengthStatus(length)
+        return "Code Too Long · " .. length .. " / " .. config.MaxCodeLength .. " Characters"
+    end
+    local function queue(seconds)
+        if e.scheduled then return end
+        e.scheduled = true
+        later(seconds, function() e.scheduled = false pump() end)
+    end
+    local function discard(count)
+        local remaining, length = {}, 0
+        for i = count + 1, #e.parts do
+            remaining[#remaining + 1] = e.parts[i]
+            length += #e.parts[i]
+        end
+        e.parts, e.partLength = remaining, length
+        e.partsRevision += 1
+        if #remaining == 0 then
+            cancel(sessionJob) sessionJob = nil
+        end
+    end
+    local function completedStatus(message)
+        emit(message)
+        later(1.4, function()
+            if not e.pending and #e.parts == 0 and e.status == message then
+                emit(e.enabled and "Waiting For Announcement..." or "Auto Redeem Off")
+            end
+        end)
+    end
+    local function finish(request, kind, message)
+        if not e.alive then return end
+        local now = deps.now()
+        -- A late result may be remembered, but must never consume a newer collection.
+        if kind == "success" or kind == "used" then
+            remember(e.redeemed, request.code, config.RedeemedTTL, now)
+        end
+        if e.pending ~= request or request.epoch ~= e.epoch then return end
+        cancel(responseJob) responseJob = nil
+        e.lastResponse = message
+        if kind == "timeout" then
+            -- Keep the request tracked: timeout cannot cancel an InvokeServer call.
+            request.timedOut = true
+            e.halted = true
+            emit("Game Response Delayed · Request Still Pending")
+            return
+        end
+        e.pending, e.halted = nil, false
+        if kind == "rate" then
+            -- The game's wait message is not a useful collection signal.
+            -- Keep the parts, skip this exact attempt, and accept the next part.
+            emit("Waiting For Next Part...")
+            if #e.parts > request.count then pump() end
+            return
+        end
+        if kind == "unknown" then
+            -- An unclear reply may have reached the server. Keep this attempt
+            -- visible until the player explicitly clears it.
+            e.halted = true
+            emit("Game reply unclear. Tap Clear")
+            return
+        end
+        if e.autoMode and (kind == "success" or kind == "terminal") then
+            armAutoMode()
+            e.lastResponse = message
+            return
+        end
+        if e.guess and kind == "used" then
+            emit("Already Redeemed · Waiting For Next Part")
+            if #e.parts > request.count then pump() end
+            return
+        end
+        if kind == "success" or kind == "used" then
+            discard(request.count)
+            deps.clearTextbox()
+            completedStatus(kind == "success" and "Code Redeemed" or "Already Redeemed")
+            pump()
+        elseif e.guess and kind ~= "terminal" then
+            emit("Waiting For Next Part...")
+            if #e.parts > request.count then pump() end
+        elseif kind == "invalid" or kind == "terminal" then
+            discard(request.count)
+            deps.clearTextbox()
+            completedStatus(kind == "invalid" and "Invalid Code"
+                or (message:lower():find("sold out", 1, true) and "Code Sold Out" or "Code Expired"))
+            pump()
+        end
+    end
+    pump = function()
+        if not e.alive or not e.enabled or e.pending or e.halted then return end
+        local code, count = candidate()
+        if not code then return end
+        -- A skipped guess stays collected so the next part can extend it.
+        -- Check before history: an old redeemed prefix must not consume it.
+        if e.guess and e.blacklistOn ~= false and guessBlacklist[guessKey(code)] then
+            emit("Guess Skipped · Waiting For Next Part")
+            return
+        end
+        -- The native textbox strips formatting and truncates at 50 characters.
+        -- Keep the complete collection visible, but never submit a clipped code.
+        if #code > config.MaxCodeLength then emit(lengthStatus(#code)) return end
+        local now = deps.now()
+        maintain(now)
+        if cached(e.redeemed, code, config.RedeemedTTL, now) then
+            if e.guess then
+                emit("Already Redeemed · Waiting For Next Part")
+                return
+            end
+            if e.autoMode then armAutoMode() return end
+            discard(count)
+            completedStatus("Already Redeemed")
+            if #e.parts > 0 then queue(0) end
+            return
+        end
+        if type(deps.skipReplayCode) == "function" and deps.skipReplayCode(code) then
+            emit(e.guess and "Guess Skipped · Waiting For Next Part" or "Already Checked")
+            return
+        end
+        if cached(e.attempts, code, config.AttemptTTL, now) then
+            if e.guess then emit("Waiting For Next Part...")
+            else
+                discard(count)
+                deps.clearTextbox()
+                completedStatus("Already Checked")
+                if #e.parts > 0 then queue(0) end
+            end
+            return
+        end
+        local ready, reason = deps.ready()
+        if not ready then emit(reason or "Waiting For The Code Box") return end
+        local request = {code = code, count = count, epoch = e.epoch}
+        e.pending = request
+        e.lastSubmitted, e.submissions = code, (e.submissions or 0) + 1
+        e.lastLatency = math.max(0, now - (e.lastPartAt or now))
+        remember(e.attempts, code, config.AttemptTTL, now)
+        -- Fire the game's submit adapter before doing any status/UI work.
+        -- Normal code redemption has no artificial debounce or wait here.
+        local ok = pcall(deps.submit, code, function(success, message)
+            finish(request, success and "success" or classify(message or ""), message or "")
+        end)
+        if not ok then
+            finish(request, "unknown", "Submit Adapter Failed")
+        elseif e.pending == request then
+            responseJob = later(config.ResponseTimeout, function()
+                if e.pending == request then finish(request, "timeout", "") end
+            end)
+            emit("Redeeming Code...")
+        end
+    end
+    function e:receive(message, duration, sound, location, senderId, messageId, remove)
+        if not self.alive or self.halted then return false end
+        if not self.enabled and not (self.autoMode and self.autoWaiting) then return false end
+        if location ~= "Top" or remove or type(message) ~= "string" then return false end
+        local sender = tonumber(senderId)
+        if config.RequireSenderId and sender ~= config.SammyUserId then return false end
+        if senderId ~= nil and sender ~= config.SammyUserId then return false end
+        local plain = clean(message)
+        local now = deps.now()
+        maintain(now)
+        local idKey = messageId ~= nil and (tostring(senderId) .. ":" .. tostring(messageId) .. ":" .. plain) or nil
+        if idKey and cached(self.seenIds, idKey, config.MessageIdTTL, now) then return false end
+        local part, index
+        local lower = plain:lower()
+        local riddleMarker = lower:find("%f[%w_]riddle%f[^%w_]") ~= nil
+        local a, b = lower:find("%f[%w_]use%s+code%f[^%w_]")
+        if not a then a, b = lower:find("%f[%w_]code%s+is%f[^%w_]") end
+        if riddleMarker then
+            -- Riddle chatter is never a code part.
+            if idKey then remember(self.seenIds, idKey, config.MessageIdTTL, now) end
+            return true
+        end
+        if self.autoMode and self.autoWaiting then
+            if not a or self.pending then return false end
+            self.autoWaiting = false
+            self.enabled, self.guess, self.partsMode = true, true, false
+            self.partsModeBeforeGuess = nil
+            -- A new trusted code announcement starts a new attempt session.
+            -- Retain both submitted-attempt and redeemed history: no implicit replay.
+            reset("Waiting For Code Parts...", true)
+        end
+        if a then
+            -- Only an explicit separator makes a marker's suffix a code payload.
+            -- A trigger such as "Use Code Now" is control text, not a code part.
+            part = plain:sub(b + 1):match("^%s*[:=]%s*(.+)$")
+            if not part then
+                if idKey then remember(self.seenIds, idKey, config.MessageIdTTL, now) end
+                return true
+            end
+        end
+        if not part and blacklist[controlText(plain)] then return false end
+        if not part and config.ExtractPart then
+            local ok, a, b = pcall(config.ExtractPart, plain)
+            if not ok then emit("Part Filter Error · Check Configuration") return false end
+            part, index = a, b
+        elseif not part then
+            -- Bare parts are the fast path; preserve their original case.
+            if config.AcceptBareParts and plain:match("^[A-Za-z0-9]+$") then part = plain
+            else
+                local n, value = plain:match("^[Pp][Aa][Rr][Tt]%s*(%d+)%s*:%s*(.+)$")
+                if n then part, index = value, tonumber(n) end
+                part = part or plain:match("^[Cc][Oo][Dd][Ee]%s*:%s*(.+)$")
+                if not part and config.AcceptBareParts and config.AcceptSentenceParts ~= false then part = plain end
+            end
+        end
+        if type(part) ~= "string" then return false end
+        -- Match CodesController's textbox cleanup without its destructive truncation.
+        -- Case is significant; spaces, newlines and punctuation are formatting.
+        if not part:match("^[A-Za-z0-9]+$") then part = part:gsub("[^A-Za-z0-9]", "") end
+        if #part < config.MinPartLength then return false end
+        if index ~= nil and (type(index) ~= "number" or index % 1 ~= 0 or index < 1) then return false end
+        local textKey = tostring(senderId) .. ":" .. plain
+        -- Text can legitimately repeat in different code parts. Only a matching
+        -- message identity proves redelivery; text-only filtering is optional.
+        if not idKey and config.DuplicateWindow > 0
+            and cached(self.seenText, textKey, config.DuplicateWindow, now) then return false end
+        local expectedIndex = self.partsMode and not self.guess and (#self.parts % self.amount) + 1 or #self.parts + 1
+        if index and index ~= expectedIndex then emit("Part Order Changed · Press Clear") return false end
+        if #self.parts >= config.MaxParts then
+            self.halted = true emit("Too Many Parts · Press Clear") return false
+        end
+        if idKey then remember(self.seenIds, idKey, config.MessageIdTTL, now) end
+        remember(self.seenText, textKey, config.DuplicateWindow, now)
+        self.parts[#self.parts + 1] = part
+        self.partLength += #part
+        self.partsRevision += 1
+        self.lastPartAt = now
+        if not self.pending and self.partLength > config.MaxCodeLength
+            and (self.guess or not self.partsMode or #self.parts <= self.amount) then
+            emit(lengthStatus(self.partLength))
+        else emit("Part " .. #self.parts .. " Detected") end
+        cancel(sessionJob) sessionJob = nil
+        if not self.guess and (not self.partsMode or #self.parts >= self.amount) then
+            pump()
+        else
+            queue(0)
+        end
+        -- Start the idle timer after the immediate submit attempt. Allocating a
+        -- delayed task should not hold up the game's Confirm button.
+        if #self.parts > 0 then
+            sessionJob = later(config.SessionTimeout, function()
+                if self.pending then return end
+                if #self.parts > 0 then
+                    if self.autoMode then armAutoMode() else reset("Waiting For Announcement...", true) end
+                end
+            end)
+        end
+        return true
+    end
+    function e:clear(retryFailed)
+        if retryFailed then
+            self.attempts, self.seenIds, self.seenText = {}, {}, {}
+            nextMaintenance = 0
+        end
+        if self.autoMode then armAutoMode()
+        else reset(self.enabled and "Waiting For Announcement..." or "Auto Redeem Off", true) end
+    end
+    function e:setAutoMode(value)
+        if value == true then
+            if not self.autoMode then
+                self.manualBeforeAuto = {enabled = self.enabled, guess = self.guess,
+                    partsMode = self.partsMode, partsModeBeforeGuess = self.partsModeBeforeGuess}
+            end
+            armAutoMode()
+        else
+            manualControl(true)
+            self:clear()
+        end
+    end
+    function e:setEnabled(value)
+        manualControl(true)
+        self.enabled = value == true
+        self:clear()
+    end
+    function e:setGuess(value)
+        if self.autoMode then manualControl(true) end
+        local nextGuess = value == true
+        if nextGuess and not self.guess then
+            self.partsModeBeforeGuess = self.partsMode
+            self.partsMode = false
+        elseif not nextGuess and self.guess then
+            self.partsMode = self.partsModeBeforeGuess == true
+        end
+        self.guess = nextGuess
+        self:clear()
+    end
+    function e:setPartsMode(value)
+        if self.autoMode then manualControl(true) end
+        self.partsMode = value == true
+        if self.partsMode then self.guess = false end
+        self.partsModeBeforeGuess = nil
+        self:clear()
+    end
+    function e:setAmount(value)
+        self.amount = math.clamp(math.floor(value), 1, config.MaxParts)
+        self:clear()
+    end
+    function e:wake() pump() end
+    function e:stop()
+        self.alive = false self.epoch += 1 self.enabled = false
+        cancelTimers()
+    end
+    function e:snapshot()
+        return {enabled = self.enabled, guess = self.guess, partsMode = self.partsMode, amount = self.amount,
+            autoMode = self.autoMode, partsModeBeforeGuess = self.partsModeBeforeGuess,
+            manualBeforeAuto = self.manualBeforeAuto,
+            redeemed = self.redeemed, attempts = self.attempts}
+    end
+    if e.autoMode then
+        -- Settings may persist; pending work and partial collections never do.
+        if not e.manualBeforeAuto then
+            e.manualBeforeAuto = {enabled = false, guess = false, partsMode = false}
+        end
+        armAutoMode()
+    elseif e.enabled then
+        e.status = "Waiting For Announcement..."
+    end
+    return e
+end
+
+-- FPS boost.
+local function createFPSController(onChanged)
+    local Lighting = game:GetService("Lighting")
+    local MaterialService = game:GetService("MaterialService")
+    local f = {enabled = false, busy = false, changedProperties = 0, textures = 0, stoppedTracks = 0}
+    local records, touched, connections, watchedAnimators = {}, {}, {}, {}
+    local watchedProperties, stoppedTracks = {}, {}
+    local worker, generation = nil, 0
+    local function notify() if onChanged then onChanged(f) end end
+    local function change(object, property, value)
+        local ok, old = pcall(function() return object[property] end)
+        if not ok or old == value then return false end
+        local keys = touched[object]
+        if not keys then keys = {} touched[object] = keys end
+        local success = pcall(function() object[property] = value end)
+        if not success then return false end
+        local record = keys[property]
+        if not record then
+            record = {object = object, property = property, old = old, applied = value}
+            keys[property] = record
+            records[#records + 1] = record
+            f.changedProperties += 1
+        else
+            -- Keep the latest game-assigned appearance when an asset finishes loading.
+            -- Our own writes do not reach this branch because old already equals value.
+            record.old, record.applied = old, value
+        end
+        return true
+    end
+    local function enforceProperty(object, property, value, isTexture)
+        local properties = watchedProperties[object]
+        if not properties then properties = {} watchedProperties[object] = properties end
+        if not properties[property] then
+            local version, writing = generation, false
+            local ok, connection = pcall(function()
+                return object:GetPropertyChangedSignal(property):Connect(function()
+                    if not f.enabled or generation ~= version or writing then return end
+                    writing = true
+                    if change(object, property, value) and isTexture then f.textures += 1 end
+                    writing = false
+                end)
+            end)
+            if ok then
+                properties[property] = connection
+                connections[#connections + 1] = connection
+            end
+        end
+        if change(object, property, value) and isTexture then f.textures += 1 end
+    end
+    local function disconnectAll()
+        for _, connection in ipairs(connections) do connection:Disconnect() end
+        connections = {}
+    end
+    local function stopTrack(track, animator)
+        if not f.enabled then return end
+        local ok, snapshot = pcall(function()
+            if not track.IsPlaying then return nil end
+            return {track = track, animator = animator, position = track.TimePosition,
+                speed = track.Speed, weight = track.WeightTarget}
+        end)
+        if ok and snapshot and pcall(track.Stop, track, 0) then
+            stoppedTracks[track] = snapshot
+            f.stoppedTracks += 1
+        end
+    end
+    local function apply(object)
+        if not f.enabled then return end
+        if object:IsA("BasePart") and not object:IsA("Terrain") then
+            -- Changing visual materials must not change the original physical properties.
+            if object.Material ~= Enum.Material.SmoothPlastic then
+                change(object, "CustomPhysicalProperties", object.CurrentPhysicalProperties)
+                change(object, "Material", Enum.Material.SmoothPlastic)
+            end
+            enforceProperty(object, "MaterialVariant", "")
+            change(object, "Reflectance", 0)
+            change(object, "CastShadow", false)
+            if object:IsA("MeshPart") then enforceProperty(object, "TextureID", "", true) end
+            if object:IsA("UnionOperation") then change(object, "UsePartColor", true) end
+        elseif object:IsA("SurfaceAppearance") then
+            -- PBR maps override MeshPart.TextureID and most maps cannot be changed at runtime.
+            if change(object, "Parent", nil) then f.textures += 1 end
+        elseif object:IsA("Decal") or object:IsA("Texture") then
+            if change(object, "Parent", nil) then f.textures += 1 end
+        elseif object:IsA("FileMesh") then
+            enforceProperty(object, "TextureId", "", true)
+        elseif object:IsA("Shirt") then
+            enforceProperty(object, "ShirtTemplate", "", true)
+        elseif object:IsA("Pants") then
+            enforceProperty(object, "PantsTemplate", "", true)
+        elseif object:IsA("ShirtGraphic") then
+            enforceProperty(object, "Graphic", "", true)
+        elseif object:IsA("ParticleEmitter") or object:IsA("Trail") or object:IsA("Beam")
+            or object:IsA("Smoke") or object:IsA("Fire") or object:IsA("Sparkles")
+            or object:IsA("Light") or object:IsA("PostEffect") or object:IsA("Highlight") then
+            enforceProperty(object, "Enabled", false)
+            if object:IsA("ParticleEmitter") then pcall(object.Clear, object) end
+        elseif object:IsA("Explosion") then
+            enforceProperty(object, "Visible", false)
+        elseif object:IsA("Sky") or object:IsA("Atmosphere") or object:IsA("Clouds") then
+            change(object, "Parent", nil)
+        elseif object:IsA("Animator") and not watchedAnimators[object] then
+            watchedAnimators[object] = true
+            local version = generation
+            -- Listen before taking the snapshot so playback started during setup is caught.
+            connections[#connections + 1] = object.AnimationPlayed:Connect(function(track)
+                if generation == version then stopTrack(track, object) end
+            end)
+            local ok, tracks = pcall(object.GetPlayingAnimationTracks, object)
+            if ok then
+                for _, track in ipairs(tracks) do stopTrack(track, object) end
+            end
+        end
+    end
+    local selector = "BasePart, SurfaceAppearance, Decal, Texture, FileMesh, Shirt, Pants, ShirtGraphic, "
+        .. "ParticleEmitter, Trail, Beam, Smoke, Fire, Sparkles, Light, PostEffect, Highlight, "
+        .. "Explosion, Sky, Atmosphere, Clouds, Animator"
+    function f:setEnabled(value)
+        value = value == true
+        if value == self.enabled then return end
+        generation += 1
+        local version = generation
+        self.enabled, self.busy = value, false
+        if worker then pcall(task.cancel, worker) worker = nil end
+        disconnectAll()
+        if not value then
+            -- Restore detached appearance objects only if their original parent still exists.
+            for i = #records, 1, -1 do
+                local record = records[i]
+                pcall(function()
+                    if record.property == "Parent" and record.old and record.old.Parent == nil then return end
+                    if record.object[record.property] == record.applied then
+                        record.object[record.property] = record.old
+                    end
+                end)
+            end
+            for _, snapshot in pairs(stoppedTracks) do
+                pcall(function()
+                    if not snapshot.animator:IsDescendantOf(workspace) or snapshot.track.IsPlaying then return end
+                    snapshot.track:Play(0, snapshot.weight, snapshot.speed)
+                    snapshot.track.TimePosition = snapshot.position
+                end)
+            end
+            records, touched, watchedAnimators, watchedProperties, stoppedTracks = {}, {}, {}, {}, {}
+            if self.renderSettings and self.previousQuality then
+                pcall(function()
+                    if self.renderSettings.QualityLevel == Enum.QualityLevel.Level01 then
+                        self.renderSettings.QualityLevel = self.previousQuality
+                    end
+                end)
+            end
+            self.renderSettings, self.previousQuality = nil, nil
+            if self.materialOverride ~= nil then
+                pcall(function()
+                    if MaterialService:GetBaseMaterialOverride(Enum.Material.SmoothPlastic) == "" then
+                        MaterialService:SetBaseMaterialOverride(Enum.Material.SmoothPlastic, self.materialOverride)
+                    end
+                end)
+                self.materialOverride = nil
+            end
+            notify()
+            return
+        end
+        self.changedProperties, self.textures, self.stoppedTracks = 0, 0, 0
+        self.busy = true
+        change(Lighting, "GlobalShadows", false)
+        change(Lighting, "EnvironmentDiffuseScale", 0)
+        change(Lighting, "EnvironmentSpecularScale", 0)
+        change(workspace.Terrain, "WaterWaveSize", 0)
+        change(workspace.Terrain, "WaterWaveSpeed", 0)
+        change(workspace.Terrain, "WaterReflectance", 0)
+        change(workspace.Terrain, "Decoration", false)
+        local qualityOk, rendering = pcall(function() return settings().Rendering end)
+        if qualityOk then
+            local setOk = pcall(function()
+                self.previousQuality = rendering.QualityLevel
+                rendering.QualityLevel = Enum.QualityLevel.Level01
+            end)
+            if setOk then self.renderSettings = rendering end
+        end
+        local overrideOk, materialOverride = pcall(MaterialService.GetBaseMaterialOverride, MaterialService, Enum.Material.SmoothPlastic)
+        if overrideOk then
+            self.materialOverride = materialOverride
+            pcall(MaterialService.SetBaseMaterialOverride, MaterialService, Enum.Material.SmoothPlastic, "")
+        end
+        connections[#connections + 1] = workspace.DescendantAdded:Connect(apply)
+        connections[#connections + 1] = Lighting.DescendantAdded:Connect(apply)
+        notify()
+        worker = task.defer(function()
+            local objects = workspace:QueryDescendants(selector)
+            local lightingObjects = Lighting:QueryDescendants(selector)
+            for _, object in ipairs(lightingObjects) do objects[#objects + 1] = object end
+            for i, object in ipairs(objects) do
+                if not self.enabled or generation ~= version then return end
+                apply(object)
+                if i % 180 == 0 then task.wait() end
+            end
+            if self.enabled and generation == version then
+                self.busy, worker = false, nil
+                notify()
+            end
+        end)
+    end
+    function f:stop() self:setEnabled(false) end
+    return f
+end
+
+-- Admin Abuse Helper.
+local function createAdminHelper(player, runService, saved, changed, deps)
+    saved = saved or {}
+    deps = deps or {}
+    local promptService = game:GetService("ProximityPromptService")
+    local h = {
+        alive = true, autoBuy = saved.autoBuy == true, antiRagdoll = saved.antiRagdoll == true,
+        lockPosition = saved.lockPosition == true, worker = nil, heartbeat = nil,
+        characterConnection = nil, humanoidConnection = nil, lockedCFrame = nil,
+        status = "Admin Abuse Helper Off",
+    }
+    local connections, characterConnections, antiConnections = {}, {}, {}
+    local visiblePrompts, visibleCount = {}, 0
+    local character, humanoid, root, antiRecord, lockRecord
+    local activePrompt, elapsed = nil, 0
+    local updateHeartbeat, attemptPurchase
+    local controls, camera = deps.controls, deps.camera
+    local function serverAuthority()
+        if type(deps.serverAuthority) ~= "function" then return false end
+        local ok, value = pcall(deps.serverAuthority)
+        return ok and value == true
+    end
+    local function ragdollActive()
+        local ok, value = pcall(function() return player:GetAttribute("RagdollEndTime") end)
+        local clockOk, now = pcall(function() return workspace:GetServerTimeNow() end)
+        return ok and clockOk and type(value) == "number" and value > now
+    end
+    local skeletalJoints = {Root = true, RootJoint = true, Waist = true, Neck = true,
+        LeftShoulder = true, RightShoulder = true, LeftElbow = true, RightElbow = true,
+        LeftWrist = true, RightWrist = true, LeftHip = true, RightHip = true,
+        LeftKnee = true, RightKnee = true, LeftAnkle = true, RightAnkle = true}
+    local protectedStates = {
+        Enum.HumanoidStateType.Ragdoll, Enum.HumanoidStateType.FallingDown,
+        Enum.HumanoidStateType.Physics, Enum.HumanoidStateType.PlatformStanding,
+    }
+    local function emit(message)
+        if message then h.status = message end
+        if changed then pcall(changed, h) end
+    end
+    local function disconnect(list)
+        for _, connection in ipairs(list) do pcall(connection.Disconnect, connection) end
+        table.clear(list)
+    end
+    local function connect(list, signal, callback)
+        local connection = signal:Connect(callback)
+        list[#list + 1] = connection
+        return connection
+    end
+    local function cancelPurchase()
+        local worker = h.worker
+        h.worker, activePrompt = nil, nil
+        if worker then pcall(task.cancel, worker) end
+    end
+    local function isBadState(state)
+        for _, protected in ipairs(protectedStates) do
+            if protected == state then return true end
+        end
+        return false
+    end
+    local function restoreAntiRagdoll()
+        disconnect(antiConnections)
+        h.humanoidConnection = nil
+        local record = antiRecord
+        antiRecord = nil
+        if not record then return end
+        for object, values in pairs(record.rig or {}) do
+            pcall(function()
+                if object.Enabled == values.applied then
+                    local restored = values.applied
+                    if ragdollActive() then restored = values.original end
+                    object.Enabled = restored
+                end
+            end)
+        end
+        if controls and record.controlsChanged and not h.lockPosition then
+            pcall(function() if controls.controlsEnabled == true and record.controlsEnabled == false and ragdollActive() then controls:Disable() end end)
+        end
+        if camera and record.cameraChanged and ragdollActive() then
+            pcall(function() if camera.CameraSubject == record.humanoid then camera.CameraSubject = record.cameraSubject end end)
+        end
+        for state, enabled in pairs(record.states) do
+            pcall(function()
+                -- Restore only our applied false value; preserve game changes made
+                -- while the toggle was active.
+                if record.humanoid:GetStateEnabled(state) == false then
+                    record.humanoid:SetStateEnabled(state, enabled)
+                end
+            end)
+        end
+        if record.platformChanged then
+            pcall(function()
+                if record.humanoid.PlatformStand == false then
+                    record.humanoid.PlatformStand = record.platformStand and ragdollActive()
+                end
+            end)
+        end
+    end
+    local function applyAntiRagdoll()
+        restoreAntiRagdoll()
+        if not h.alive or not h.antiRagdoll or not humanoid then return end
+        local current = humanoid
+        local clock = deps.now or os.clock
+        local record = {humanoid = current, states = {}, platformStand = current.PlatformStand,
+            platformChanged = false, rig = {}, controlsEnabled = controls and controls.controlsEnabled,
+            cameraSubject = camera and camera.CameraSubject}
+        antiRecord = record
+        if not serverAuthority() then
+            for _, state in ipairs(protectedStates) do
+                local ok, enabled = pcall(current.GetStateEnabled, current, state)
+                if ok then
+                    record.states[state] = enabled
+                    pcall(current.SetStateEnabled, current, state, false)
+                end
+            end
+        end
+        local writing, lastRecovery = false, -math.huge
+        local impactUntil, ragdollUntil = 0, 0
+        local safeVelocity, safeTime, safeRoot = Vector3.zero, clock(), nil
+        local upwardSpeed, upwardTime, airborne = 0, clock(), false
+        local jumpGeneration, safeJumpGeneration, jumpQueued = 0, 0, false
+        local recover
+        local function hitRoot()
+            if not character or player.Character ~= character or current ~= humanoid or current.Health <= 0
+                or not character:IsDescendantOf(workspace) then return nil end
+            local part = root and root.Parent == character and root or character:FindFirstChild("HumanoidRootPart")
+            if not part or not part:IsA("BasePart") or not part:IsDescendantOf(character) then return nil end
+            return part
+        end
+        local function locallyControlled(part)
+            return not serverAuthority() and not part.Anchored and not part:GetAttribute("NetworkOwnerSet")
+        end
+        local function jumpSpeed()
+            if current.UseJumpPower then return math.max(0, current.JumpPower) end
+            return math.sqrt(2 * math.max(0, workspace.Gravity) * math.max(0, current.JumpHeight))
+        end
+        local function startJump(fromState)
+            if h.lockPosition or current.Health <= 0 then return end
+            local now = clock()
+            if fromState and jumpQueued and now - upwardTime <= 0.25 then
+                jumpQueued = false
+                return -- The state transition belongs to the already recorded input.
+            end
+            if not fromState and (current.FloorMaterial == Enum.Material.Air
+                or current:GetState() == Enum.HumanoidStateType.Jumping) then return end
+            upwardSpeed, upwardTime, airborne = jumpSpeed(), clock(), true
+            jumpGeneration += 1
+            jumpQueued = not fromState
+        end
+        local function markImpact()
+            if writing or not h.alive or not h.antiRagdoll or current ~= humanoid or current.Health <= 0 then return end
+            local now = clock()
+            if now >= impactUntil and now >= ragdollUntil then
+                -- Use the last clean sample, not velocity already contaminated by a hit.
+                local part = hitRoot()
+                local clean = part and part == safeRoot and now - safeTime <= 0.25
+                local pendingJump = jumpQueued and now - upwardTime <= 0.25
+                if not pendingJump and (not clean or jumpGeneration <= safeJumpGeneration) then
+                    upwardSpeed = clean and math.max(0, safeVelocity.Y - math.max(0, workspace.Gravity) * (now - safeTime)) or 0
+                    upwardTime = now
+                    airborne = current.FloorMaterial == Enum.Material.Air
+                    if current.Jump then startJump()
+                    elseif not clean and current:GetState() == Enum.HumanoidStateType.Jumping then startJump(true) end
+                end
+            end
+            -- CombatController can delay its impulse for up to one second.
+            impactUntil = math.max(impactUntil, now + 1.1)
+        end
+        local function refreshRagdollWindow()
+            local ok, endTime = pcall(function() return player:GetAttribute("RagdollEndTime") end)
+            local clockOk, serverNow = pcall(function() return workspace:GetServerTimeNow() end)
+            if ok and clockOk and type(endTime) == "number" and endTime > serverNow then
+                markImpact()
+                ragdollUntil = clock() + endTime - serverNow
+            else ragdollUntil = 0 end
+        end
+        local function correctMotion(sample)
+            if not h.alive or not h.antiRagdoll then return end
+            local part = hitRoot()
+            if not part then return end
+            local now = clock()
+            if now >= impactUntil and now >= ragdollUntil then
+                if sample ~= false then
+                    safeVelocity, safeTime, safeRoot = part.AssemblyLinearVelocity, now, part
+                    safeJumpGeneration = jumpGeneration
+                end
+                return
+            end
+            if not locallyControlled(part) then return end
+            if recover then recover() end
+            local velocity = part.AssemblyLinearVelocity
+            local walkSpeed = math.max(0, current.WalkSpeed)
+            local planarSpeed = math.sqrt(velocity.X * velocity.X + velocity.Z * velocity.Z)
+            local cleanSpeed = safeRoot == part and math.sqrt(safeVelocity.X * safeVelocity.X + safeVelocity.Z * safeVelocity.Z) or 0
+            local planarLimit = math.max(walkSpeed, math.min(cleanSpeed, walkSpeed * 1.5))
+            -- Allow normal walking/sprinting. Large hit impulses follow the player's input.
+            local x, y, z = velocity.X, velocity.Y, velocity.Z
+            if planarSpeed > planarLimit + 1 then
+                local direction = current.MoveDirection
+                local magnitude = math.sqrt(direction.X * direction.X + direction.Z * direction.Z)
+                local scale = magnitude > 1 and 1 / magnitude or 1
+                if h.lockPosition then scale = 0 end
+                x, z = direction.X * scale * walkSpeed, direction.Z * scale * walkSpeed
+            end
+            local grounded = current.FloorMaterial ~= Enum.Material.Air
+            if not grounded then airborne = true end
+            if grounded and airborne and velocity.Y <= 0 and current:GetState() ~= Enum.HumanoidStateType.Jumping
+                and not (jumpQueued and now - upwardTime <= 0.25) then
+                upwardSpeed, upwardTime, airborne = 0, now, false
+            end
+            local ceiling = math.max(0, upwardSpeed - math.max(0, workspace.Gravity) * (now - upwardTime))
+            if y > ceiling then y = ceiling end
+            -- Leave downward velocity alone: stopping a fall here would suspend the avatar.
+            if x ~= velocity.X or y ~= velocity.Y or z ~= velocity.Z then
+                part.AssemblyLinearVelocity = Vector3.new(x, y, z)
+            end
+            if part.AssemblyAngularVelocity.Magnitude > 0.01 then part.AssemblyAngularVelocity = Vector3.zero end
+        end
+        local function watchJoint(object)
+            if record.rig[object] or serverAuthority() then return end
+            local constraint = object:IsA("BallSocketConstraint")
+            if not (constraint or object:IsA("AnimationConstraint") or object:IsA("Motor6D")) then return end
+            local name = constraint and object.Name:gsub("BallSocket$", "") or object.Name
+            if not skeletalJoints[name] then return end
+            local values = {original = object.Enabled, applied = not constraint, writing = false}
+            record.rig[object] = values
+            local function keepJoint()
+                if values.writing or not h.alive or not h.antiRagdoll or current ~= humanoid
+                    or current.Health <= 0 or serverAuthority() then return end
+                if object.Enabled == values.applied then return end
+                markImpact()
+                values.original = object.Enabled values.writing = true
+                pcall(function() object.Enabled = values.applied end)
+                values.writing = false
+            end
+            connect(antiConnections, object:GetPropertyChangedSignal("Enabled"), keepJoint)
+            keepJoint()
+        end
+        recover = function(state)
+            if writing or not h.alive or not h.antiRagdoll or current ~= humanoid or current.Health <= 0 then return end
+            if clock() >= impactUntil and clock() >= ragdollUntil and not isBadState(state or current:GetState()) then return end
+            writing = true
+            pcall(function()
+                if not serverAuthority() and current.PlatformStand then
+                    record.platformStand, record.platformChanged = true, true
+                    current.PlatformStand = false
+                end
+                if controls and not h.lockPosition and controls.controlsEnabled == false then
+                    record.controlsEnabled, record.controlsChanged = false, true
+                    controls:Enable()
+                end
+                if camera and camera.CameraSubject ~= current and camera.CameraSubject and character
+                    and camera.CameraSubject:IsDescendantOf(character) then
+                    record.cameraSubject, record.cameraChanged = camera.CameraSubject, true
+                    camera.CameraSubject = current
+                end
+                if not serverAuthority() and isBadState(state or current:GetState()) and clock() - lastRecovery > 0.1 then
+                    lastRecovery = clock()
+                    -- GettingUp can add a stand-up kick while the rig is still being restored.
+                    local nextState = current.FloorMaterial == Enum.Material.Air
+                        and Enum.HumanoidStateType.Freefall or Enum.HumanoidStateType.Running
+                    current:ChangeState(nextState)
+                end
+            end)
+            writing = false
+        end
+        refreshRagdollWindow()
+        pcall(function()
+            for _, object in ipairs(character:QueryDescendants("AnimationConstraint, Motor6D, BallSocketConstraint")) do watchJoint(object) end
+            connect(antiConnections, character.DescendantAdded, watchJoint)
+        end)
+        h.humanoidConnection = connect(antiConnections, current.StateChanged, function(previous, state)
+            if writing then return end
+            if state == Enum.HumanoidStateType.Jumping and previous ~= state then
+                startJump(true)
+            elseif isBadState(state) then
+                markImpact()
+                recover(state)
+            end
+        end)
+        connect(antiConnections, current:GetPropertyChangedSignal("Jump"), function()
+            if current.Jump then startJump() end
+        end)
+        connect(antiConnections, current:GetPropertyChangedSignal("PlatformStand"), function()
+            if not writing and current.PlatformStand then markImpact() recover() end
+        end)
+        connect(antiConnections, current.Died, function()
+            if antiRecord == record then restoreAntiRagdoll() end
+        end)
+        pcall(function()
+            connect(antiConnections, player:GetAttributeChangedSignal("RagdollEndTime"), function()
+                refreshRagdollWindow()
+                task.defer(function() if antiRecord == record then recover() end end)
+            end)
+        end)
+        if deps.impactSignal then
+            connect(antiConnections, deps.impactSignal, function() markImpact() end)
+        end
+        if camera then connect(antiConnections, camera:GetPropertyChangedSignal("CameraSubject"), function() recover() end) end
+        -- Remove impulses both before integration and after collision responses.
+        if runService.PreSimulation then connect(antiConnections, runService.PreSimulation, function() correctMotion(false) end) end
+        connect(antiConnections, runService.PostSimulation or runService.Heartbeat, correctMotion)
+        recover()
+    end
+
+    local function releasePosition()
+        local record = lockRecord
+        lockRecord, h.lockedCFrame = nil, nil
+        if not record then return end
+        if controls and record.controlsEnabled == true then
+            pcall(function() if controls.controlsEnabled == false and (h.antiRagdoll or not ragdollActive()) then controls:Enable() end end)
+        end
+    end
+    local function capturePosition()
+        releasePosition()
+        if not h.alive or not h.lockPosition or not root then return end
+        local ok, record = pcall(function()
+            return {root = root, cframe = root.CFrame, humanoid = humanoid,
+                controlsEnabled = controls and controls.controlsEnabled}
+        end)
+        if not ok then return end
+        lockRecord, h.lockedCFrame = record, record.cframe
+        pcall(function()
+            if controls then controls:Disable() end
+            if humanoid then
+                humanoid.Jump = false humanoid:Move(Vector3.zero, false)
+            end
+        end)
+    end
+    local function currentRoot()
+        if not root or not character or player.Character ~= character then return nil end
+        if not root:IsDescendantOf(character) or not character:IsDescendantOf(workspace) then return nil end
+        if not humanoid or humanoid.Health <= 0 then return nil end
+        return root
+    end
+    local function brainrotPurchase(prompt)
+        if not prompt:IsA("ProximityPrompt") or not prompt:IsDescendantOf(workspace)
+            or not prompt:HasTag("AnimalPurchasePrompt") then return false end
+        if tostring(prompt.ActionText):lower():match("^%s*(.-)%s*$") ~= "purchase" then return false end
+        local model = prompt:FindFirstAncestorOfClass("Model")
+        local uid = prompt:GetAttribute("UID")
+        return model ~= nil and model:HasTag("Animal") and type(uid) == "string" and uid ~= ""
+            and uid == model.Name and type(model:GetAttribute("Index")) == "string"
+    end
+    local function promptPosition(prompt)
+        local parent = prompt.Parent
+        if not parent then return nil end
+        if parent:IsA("Attachment") then return parent.WorldPosition end
+        if parent:IsA("BasePart") then return parent.Position end
+        if parent:IsA("Model") then return parent:GetPivot().Position end
+        return nil
+    end
+    local function nearbyVisible(prompt, record)
+        if not h.alive or not h.autoBuy or visiblePrompts[prompt] ~= record
+            or record.attempted then return nil end
+        local current = currentRoot()
+        if not current or not brainrotPurchase(prompt) or not prompt.Enabled
+            or prompt:GetAttribute("Disabled") == true
+            or prompt:GetAttribute("TargetPlayer") == player.UserId then return nil end
+        local position = promptPosition(prompt)
+        if not position or prompt.MaxActivationDistance <= 0 then return nil end
+        local distance = (current.Position - position).Magnitude
+        if distance > prompt.MaxActivationDistance then return nil end
+        return distance
+    end
+    local function removePrompt(prompt)
+        if visiblePrompts[prompt] then
+            visiblePrompts[prompt] = nil
+            visibleCount -= 1
+        end
+        if activePrompt == prompt then cancelPurchase() end
+        updateHeartbeat()
+    end
+    local function cleanupTracked()
+        local changedSet = false
+        for prompt in pairs(visiblePrompts) do
+            local ok, alive = pcall(function()
+                return prompt:IsDescendantOf(workspace) and prompt.Enabled
+            end)
+            if not ok or not alive then
+                visiblePrompts[prompt] = nil
+                visibleCount -= 1
+                changedSet = true
+                if activePrompt == prompt then cancelPurchase() end
+            end
+        end
+        return changedSet
+    end
+    attemptPurchase = function()
+        if h.worker or not h.alive or not h.autoBuy or type(fireproximityprompt) ~= "function" then return end
+        local nearest, record, best = nil, nil, math.huge
+        for prompt, entry in pairs(visiblePrompts) do
+            local ok, distance = pcall(nearbyVisible, prompt, entry)
+            if ok and distance and distance < best then nearest, record, best = prompt, entry, distance end
+        end
+        if not nearest then return end
+        local job
+        job = task.defer(function()
+            if h.worker ~= job then return end
+            local ok, distance = pcall(nearbyVisible, nearest, record)
+            if ok and distance then
+                record.attempted = true
+                emit("Purchasing Nearby Brainrot...")
+                -- Activate once, after visibility and distance are revalidated.
+                -- The executor prompt helper completes activation immediately.
+                pcall(fireproximityprompt, nearest)
+            end
+            if h.worker == job then
+                h.worker, activePrompt = nil, nil
+                if h.alive and h.autoBuy then emit("Auto Buy Active") end
+            end
+        end)
+        h.worker, activePrompt = job, nearest
+    end
+    updateHeartbeat = function()
+        local needed = h.alive and (h.lockPosition or (h.autoBuy and visibleCount > 0))
+        if not needed then
+            if h.heartbeat then h.heartbeat:Disconnect() h.heartbeat = nil end
+            return
+        end
+        if h.heartbeat then return end
+        h.heartbeat = runService.Heartbeat:Connect(function(dt)
+            if not h.alive then return end
+            cleanupTracked()
+            if h.lockPosition and lockRecord and currentRoot() == lockRecord.root then
+                pcall(function()
+                    if controls and controls.controlsEnabled then controls:Disable() end
+                    if humanoid then humanoid.Jump = false humanoid:Move(Vector3.zero, false) end
+                end)
+            end
+            if h.autoBuy and visibleCount > 0 then
+                elapsed += dt
+                if elapsed >= 0.1 then elapsed = 0 attemptPurchase() end
+            end
+            if visibleCount == 0 and not h.lockPosition then updateHeartbeat() end
+        end)
+    end
+    local function refreshCharacterParts()
+        if not h.alive or not character or player.Character ~= character then return end
+        local nextHumanoid = character:FindFirstChildOfClass("Humanoid")
+        local nextRoot = character:FindFirstChild("HumanoidRootPart")
+        if nextRoot and not nextRoot:IsA("BasePart") then nextRoot = nil end
+        local humanoidChanged = nextHumanoid ~= humanoid
+        if humanoidChanged then
+            restoreAntiRagdoll()
+            humanoid = nextHumanoid
+            applyAntiRagdoll()
+            if humanoid then
+                pcall(function() connect(characterConnections, humanoid.Died, function() releasePosition() end) end)
+            end
+        end
+        if nextRoot ~= root then
+            releasePosition()
+            root = nextRoot
+            capturePosition()
+        elseif humanoidChanged and h.lockPosition then
+            capturePosition()
+        end
+        updateHeartbeat()
+    end
+    local function bindCharacter(nextCharacter)
+        cancelPurchase()
+        disconnect(characterConnections)
+        restoreAntiRagdoll()
+        releasePosition()
+        character, humanoid, root = nextCharacter, nil, nil
+        if nextCharacter then
+            connect(characterConnections, nextCharacter.ChildAdded, refreshCharacterParts)
+            connect(characterConnections, nextCharacter.ChildRemoved, refreshCharacterParts)
+            refreshCharacterParts()
+        end
+        updateHeartbeat()
+    end
+    function h:setAutoBuy(value)
+        if not self.alive then return end
+        self.autoBuy = value == true
+        cancelPurchase()
+        elapsed = 0
+        updateHeartbeat()
+        if self.autoBuy and type(fireproximityprompt) ~= "function" then
+            emit("Auto Buy Needs Fireproximityprompt")
+        else
+            emit(self.autoBuy and "Auto Buy Active" or "Auto Buy Off")
+            if self.autoBuy then attemptPurchase() end
+        end
+    end
+    function h:setRuntime(nextControls, nextAuthority, nextImpactSignal)
+        if nextControls then controls = nextControls end
+        if type(nextAuthority) == "function" then deps.serverAuthority = nextAuthority end
+        if nextImpactSignal then deps.impactSignal = nextImpactSignal end
+        if self.antiRagdoll then applyAntiRagdoll() end
+    end
+    function h:setAntiRagdoll(value)
+        if not self.alive then return end
+        self.antiRagdoll = value == true
+        applyAntiRagdoll()
+        emit(self.antiRagdoll and "Anti-Ragdoll Active" or "Anti-Ragdoll Off")
+    end
+    function h:setLockPosition(value)
+        if not self.alive then return end
+        local nextValue = value == true
+        if nextValue == self.lockPosition and (not nextValue or lockRecord) then return end
+        self.lockPosition = nextValue
+        if self.lockPosition then capturePosition() else releasePosition() end
+        updateHeartbeat()
+        emit(self.lockPosition and "Movement Input Locked" or "Position Lock Off")
+    end
+    function h:stop()
+        if not self.alive then return end
+        self.alive, self.autoBuy, self.antiRagdoll, self.lockPosition = false, false, false, false
+        cancelPurchase()
+        if self.heartbeat then self.heartbeat:Disconnect() self.heartbeat = nil end
+        disconnect(connections)
+        disconnect(characterConnections)
+        restoreAntiRagdoll()
+        releasePosition()
+        table.clear(visiblePrompts)
+        visibleCount = 0
+        character, humanoid, root, self.characterConnection = nil, nil, nil, nil
+    end
+    function h:snapshot()
+        return {autoBuy = self.autoBuy, antiRagdoll = self.antiRagdoll, lockPosition = self.lockPosition}
+    end
+    connect(connections, promptService.PromptShown, function(prompt)
+        if not h.alive or visiblePrompts[prompt] or visibleCount >= 32 then return end
+        local ok, purchase = pcall(brainrotPurchase, prompt)
+        if not ok or not purchase then return end
+        visiblePrompts[prompt] = {attempted = false}
+        visibleCount += 1
+        updateHeartbeat()
+        if h.autoBuy then attemptPurchase() end
+    end)
+    connect(connections, promptService.PromptHidden, removePrompt)
+    h.characterConnection = connect(connections, player.CharacterAdded, function(nextCharacter)
+        if h.alive then bindCharacter(nextCharacter) end
+    end)
+    connect(connections, player.CharacterRemoving, function(oldCharacter)
+        if oldCharacter == character then bindCharacter(nil) end
+    end)
+    bindCharacter(player.Character)
+    if h.autoBuy then h:setAutoBuy(true)
+    elseif h.lockPosition then emit("Movement Input Locked")
+    elseif h.antiRagdoll then emit("Anti-Ragdoll Active") end
+    return h
+end
+
+
+-- Send confirmed redemptions to the configured webhook once.
+local function createWebhookRewardRecognizer(animals)
+    local names = {}
+    if type(animals) == "table" then
+        for name in pairs(animals) do
+            if type(name) == "string" and name ~= "" and #name <= 512 then
+                names[#names + 1] = {name = name, text = name:lower():gsub("%s+", " ")}
+            end
+        end
+    end
+    table.sort(names, function(a, b) return #a.text == #b.text and a.text < b.text or #a.text > #b.text end)
+    local function wordByte(value) return value ~= "" and value:match("[%w_\128-\255]") ~= nil end
+    local function listGap(value)
+        if value:find("[%.!?;:]") then return false end
+        value = value:gsub("%f[%a]and%f[%A]", ""):gsub("[%s,'\"&]", "")
+        return value == ""
+    end
+    return function(message)
+        if type(message) ~= "string" then return nil end
+        local text = message:gsub("&amp;", "&"):gsub("&apos;", "'"):gsub("&quot;", '"')
+            :gsub("<[^>]*>", ""):lower():gsub("%s+", " ")
+        if not text:match("%f[%a]spawned%f[%A]") and not text:match("%f[%a]received%f[%A]") then return nil end
+        -- Negative/uncertain wording is deliberately left as the native message.
+        for _, negative in ipairs({"not", "failed", "cannot", "invalid", "unable", "error"}) do
+            if text:match("%f[%a]" .. negative .. "%f[%A]") then return nil end
+        end
+        if text:find("can't", 1, true) or text:find("couldn't", 1, true) or text:find("wasn't", 1, true) then return nil end
+        local matches = {}
+        -- Longest names claim their span first, so a shorter catalog name inside
+        -- another animal cannot create a second, invented reward.
+        for _, entry in ipairs(names) do
+            local from = 1
+            while true do
+                local first, last = text:find(entry.text, from, true)
+                if not first then break end
+                from = last + 1
+                if not wordByte(text:sub(first - 1, first - 1)) and not wordByte(text:sub(last + 1, last + 1)) then
+                    local overlap = false
+                    for _, existing in ipairs(matches) do
+                        if first <= existing.last and last >= existing.first then overlap = true break end
+                    end
+                    if not overlap then matches[#matches + 1] = {first = first, last = last, name = entry.name} end
+                end
+            end
+        end
+        table.sort(matches, function(a, b) return a.first < b.first end)
+        for _, entry in ipairs(matches) do
+            local before = text:sub(1, entry.first - 1):gsub("['\"]", "")
+            local after = text:sub(entry.last + 1):gsub("^['\"]", "")
+            for _, verb in ipairs({"spawned", "received"}) do
+                for _, article in ipairs({"", "a", "an", "the"}) do
+                    local ending = article == "" and (verb .. "%s+$") or (verb .. "%s+" .. article .. "%s+$")
+                    if before:match("%f[%a]" .. ending) then entry.reliable = true end
+                end
+            end
+            for _, prefix in ipairs({"has%s+been", "have%s+been", "was", "were"}) do
+                if after:match("^%s+" .. prefix .. "%s+spawned%f[%A]")
+                    or after:match("^%s+" .. prefix .. "%s+successfully%s+spawned%f[%A]") then entry.reliable = true end
+            end
+            if after:match("^%s+spawned%f[%A]") then entry.reliable = true end
+        end
+        for index = 2, #matches do
+            local previous, current = matches[index - 1], matches[index]
+            if previous.reliable and listGap(text:sub(previous.last + 1, current.first - 1)) then current.reliable = true end
+        end
+        for index = #matches - 1, 1, -1 do
+            local current, following = matches[index], matches[index + 1]
+            if following.reliable and listGap(text:sub(current.last + 1, following.first - 1)) then current.reliable = true end
+        end
+        local result, seen = {}, {}
+        for _, entry in ipairs(matches) do
+            if entry.reliable and not seen[entry.name] then result[#result + 1], seen[entry.name] = entry.name, true end
+        end
+        return #result > 0 and table.concat(result, ", ") or nil
+    end
+end
+
+local function createRedemptionWebhook(config, deps, saved)
+    config, deps, saved = config or {}, deps or {}, saved or {}
+    local w = {alive = true, status = "Webhook Off", postedCount = 0, failedCount = 0, pendingCount = 0}
+    local history, jobs, active = {}, {}, {}
+    local count, sequence = 0, 0
+    local configuredLimit = tonumber(config.WebhookCacheLimit) or 256
+    if configuredLimit ~= configuredLimit then configuredLimit = 256 end
+    local limit = math.clamp(math.floor(configuredLimit), 1, 2048)
+    local function emit(status)
+        if status then w.status = status end
+        if type(deps.changed) == "function" then pcall(deps.changed, w) end
+    end
+    local function now()
+        if type(deps.now) == "function" then
+            local ok, value = pcall(deps.now)
+            if ok and type(value) == "number" and value == value and math.abs(value) < math.huge then return value end
+        end
+        return os.time()
+    end
+    local function codeValue(value)
+        if type(value) ~= "string" then return nil end
+        local code = value:match("^%s*(.-)%s*$")
+        if #code == 0 or #code > 50 or not code:match("^[A-Za-z0-9]+$") then return nil end
+        return code, code:lower()
+    end
+    local function endpoint()
+        if config.WebhookEnabled ~= true then return nil, "disabled" end
+        local value = config.WebhookUrl
+        if type(value) ~= "string" or #value > 4096 then return nil, "invalid_url" end
+        value = value:match("^%s*(.-)%s*$")
+        if not value:match("^https://discord%.com/api/webhooks/%d+/[A-Za-z0-9_%.%-]+$") then
+            return nil, "invalid_url"
+        end
+        return value
+    end
+    local function truncate(value, maxCharacters)
+        local length = utf8.len(value)
+        if not length then value = value:gsub("[\128-\255]", "") length = #value end
+        if length <= maxCharacters then return value end
+        local nextByte = utf8.offset(value, maxCharacters - 2)
+        return value:sub(1, nextByte - 1) .. "..."
+    end
+    local function lowercasePlain(value)
+        value = tostring(value or ""):gsub("&amp;", "&"):gsub("&apos;", "'")
+            :gsub("&quot;", '"'):gsub("&lt;", "<"):gsub("&gt;", ">")
+            :gsub("<[^>]*>", ""):gsub("[%z\1-\31\127]", " ")
+            :gsub("[`*_~|\\]", ""):gsub("@", "(at)")
+        local ok, result = pcall(function()
+            local characters = {}
+            for _, point in utf8.codes(value) do
+                local emoji = (point >= 0x1F000 and point <= 0x1FAFF)
+                    or (point >= 0x2600 and point <= 0x27BF)
+                    or (point >= 0x2300 and point <= 0x23FF)
+                    or (point >= 0x2190 and point <= 0x21FF)
+                    or (point >= 0x2B00 and point <= 0x2BFF)
+                    or point == 0xA9 or point == 0xAE or point == 0x203C or point == 0x2049
+                    or point == 0x2122 or point == 0x2139 or point == 0x2934 or point == 0x2935
+                    or point == 0x3030 or point == 0x303D or point == 0x3297 or point == 0x3299
+                    or point == 0xFE0F or point == 0xFE0E or point == 0x200D or point == 0x20E3
+                if not emoji then
+                    if (point >= 0x41 and point <= 0x5A) or (point >= 0xC0 and point <= 0xD6)
+                        or (point >= 0xD8 and point <= 0xDE) or (point >= 0x410 and point <= 0x42F)
+                        or (point >= 0x391 and point <= 0x3A1) or (point >= 0x3A3 and point <= 0x3AB) then
+                        point += 0x20
+                    elseif point >= 0x400 and point <= 0x40F then point += 0x50
+                    elseif point == 0x130 then point = 0x69
+                    elseif point == 0x178 then point = 0xFF
+                    elseif point == 0x1E9E then point = 0xDF
+                    elseif ((point >= 0x100 and point <= 0x12F)
+                        or (point >= 0x132 and point <= 0x137)
+                        or (point >= 0x14A and point <= 0x177)) and point % 2 == 0 then point += 1
+                    elseif ((point >= 0x139 and point <= 0x148)
+                        or (point >= 0x179 and point <= 0x17E)) and point % 2 == 1 then point += 1 end
+                    characters[#characters + 1] = utf8.char(point)
+                end
+            end
+            return table.concat(characters)
+        end)
+        if not ok then result = value:gsub("[\128-\255]", ""):lower() end
+        return result:lower():gsub("%s+", " "):match("^%s*(.-)%s*$")
+    end
+    local function rewardName(message)
+        if type(deps.recognizeReward) == "function" then
+            local ok, reward = pcall(deps.recognizeReward, message)
+            if ok and type(reward) == "string" then
+                reward = lowercasePlain(reward)
+                if reward ~= "" then return truncate(reward, 256) end
+            end
+        end
+        -- Only an explicit brainrot label is sufficient without a known-name
+        -- catalog adapter. Generic "you received ..." can describe currency.
+        local reward = message:match("%f[%a]brainrot%f[%A]%s*[:%-]%s*(.+)")
+            or message:match("^you%s+received%s+a?%s*brainrot%s+(.+)$")
+            or message:match("^spawned%s+brainrot%s*[:%-]?%s*(.+)$")
+            or message:match("^brainrot%s+spawned%s*[:%-]?%s*(.+)$")
+            or message:match("^successfully%s+redeemed%s+brainrot%s*[:%-]?%s*(.+)$")
+            or message:match("^you%s+spawned%s+(.+)%s+brainrot[.!]?$" )
+        if not reward then return nil end
+        reward = reward:match("^([^!;]+)") or ""
+        reward = reward:gsub("%s+has%s+been%s+spawned.*$", ""):gsub("[%.%s]+$", "")
+        if reward == "" then return nil end
+        return truncate(reward, 256)
+    end
+    local function payloadFor(code, message)
+        local messageText = truncate(lowercasePlain(message), 4000)
+        local reward = rewardName(messageText)
+        local lines = {reward and ("brainrot: " .. reward) or "code redeemed"}
+        if config.WebhookDetail ~= "reward_only" then lines[#lines + 1] = "code: " .. code:lower() end
+        if not reward then lines[#lines + 1] = "game message: " .. (messageText ~= "" and messageText or "empty response") end
+        return {content = truncate(table.concat(lines, "\n"), 2000), allowed_mentions = {parse = {}}}
+    end
+    local function oldestRemovable()
+        local oldestKey, oldest
+        for key, record in pairs(history) do
+            if not active[record] and (not oldest or record.order < oldest.order
+                or (record.order == oldest.order and key < oldestKey)) then
+                oldestKey, oldest = key, record
+            end
+        end
+        return oldestKey
+    end
+    local function makeRoom()
+        while count >= limit do
+            local oldest = oldestRemovable()
+            if not oldest then return false end
+            history[oldest], count = nil, count - 1
+        end
+        return true
+    end
+    local function import(records, state)
+        if type(records) ~= "table" then return end
+        for key, source in pairs(records) do
+            local _, normalized = codeValue(key)
+            if normalized and not history[normalized] then
+                local actual = type(source) == "table" and source.code or key
+                local code, actualKey = codeValue(actual)
+                if actualKey ~= normalized then code = key end
+                local order = type(source) == "table" and tonumber(source.order) or nil
+                if not order or order ~= order or math.abs(order) == math.huge then order = sequence + 1 end
+                sequence = math.max(sequence, order)
+                local timestamp = type(source) == "table" and tonumber(source.at) or tonumber(source)
+                if timestamp and (timestamp ~= timestamp or math.abs(timestamp) == math.huge) then timestamp = nil end
+                history[normalized] = {code = code, at = timestamp or now(), order = order, state = state}
+                count += 1
+                if state == "posted" then w.postedCount += 1 end
+            end
+        end
+    end
+    import(saved.posted, "posted")
+    import(saved.reserved, "reserved")
+    while count > limit do
+        local oldest = oldestRemovable()
+        if not oldest then break end
+        history[oldest], count = nil, count - 1
+    end
+    local function finish(record, successful, status)
+        jobs[record], active[record] = nil, nil
+        record.state = successful and "posted" or "failed"
+        w.pendingCount = math.max(0, w.pendingCount - 1)
+        if successful then w.postedCount += 1 else w.failedCount += 1 end
+        if w.alive then emit(status) end
+    end
+    function w:successful(value, message)
+        if not self.alive then return false, "stopped" end
+        local url, reason = endpoint()
+        if not url then
+            emit(reason == "disabled" and "Webhook Off" or "Webhook URL Not Configured")
+            return false, reason
+        end
+        local code, key = codeValue(value)
+        if not code then return false, "invalid_code" end
+        if history[key] then return false, "duplicate" end
+        if type(deps.request) ~= "function" or type(deps.encode) ~= "function" or type(deps.defer) ~= "function" then
+            emit("Webhook Transport Unavailable")
+            return false, "unavailable"
+        end
+        if not makeRoom() then emit("Webhook Queue Full") return false, "queue_full" end
+        sequence += 1
+        local record = {code = code, at = now(), order = sequence, state = "reserved"}
+        history[key], count, active[record] = record, count + 1, true
+        self.pendingCount += 1
+        local started = false
+        local ok, job = pcall(deps.defer, function()
+            started = true
+            if not self.alive or record.state ~= "reserved" then return end
+            -- Configuration may have been switched off while this job was queued.
+            local currentUrl = endpoint()
+            if currentUrl ~= url then finish(record, false, "Webhook Cancelled") return end
+            local encoded, body = pcall(function() return deps.encode(payloadFor(code, message)) end)
+            if not encoded or type(body) ~= "string" then
+                finish(record, false, "Webhook Encoding Failed") return
+            end
+            record.state = "sending"
+            local sent, response = pcall(deps.request, {
+                Url = url .. "?wait=true", Method = "POST",
+                Headers = {["Content-Type"] = "application/json"}, Body = body,
+            })
+            if not sent then finish(record, false, "Webhook Request Failed") return end
+            local status = type(response) == "table" and tonumber(response.StatusCode or response.status_code or response.status) or nil
+            if status and (status ~= status or status < 100 or status > 599 or status % 1 ~= 0) then status = nil end
+            if status and status >= 200 and status < 300 then
+                finish(record, true, "Webhook Posted")
+            elseif status == 429 then
+                finish(record, false, "Webhook Rate Limited")
+            elseif status then
+                finish(record, false, "Webhook HTTP " .. tostring(math.floor(status)))
+            else finish(record, false, "Webhook Response Unclear") end
+        end)
+        if not ok or (job == nil and not started) then
+            if active[record] then finish(record, false, "Webhook Scheduling Failed") end
+            return false, "schedule_failed"
+        end
+        if active[record] then jobs[record] = job end
+        if not started then emit("Webhook Queued") end
+        return true
+    end
+    function w:stop()
+        if not self.alive then return end
+        self.alive = false
+        for record, job in pairs(jobs) do
+            if type(deps.cancel) == "function" then pcall(deps.cancel, job) end
+            jobs[record], active[record] = nil, nil
+        end
+        self.pendingCount = 0
+        self.status = "Webhook Stopped"
+    end
+    function w:snapshot()
+        local snapshot = {posted = {}, reserved = {}}
+        for key, record in pairs(history) do
+            local target = record.state == "posted" and snapshot.posted or snapshot.reserved
+            target[key] = {code = record.code, at = record.at, order = record.order}
+        end
+        return snapshot
+    end
+    local initialUrl, reason = endpoint()
+    w.status = initialUrl and "Webhook Ready" or (reason == "disabled" and "Webhook Off" or "Webhook URL Not Configured")
+    return w
+end
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Input = game:GetService("UserInputService")
+local Tween = game:GetService("TweenService")
+local RunService = game:GetService("RunService")
+local player = Players.LocalPlayer
+if not player then warn("Arclight: run in a client") return end
+local playerGui = player:WaitForChild("PlayerGui", 20)
+if not playerGui then warn("Arclight: PlayerGui not ready") return end
+local env = getgenv and getgenv() or _G
+local KEY, GUI_NAME = "__nightfall_auto_code_redeemer", "NightfallAutoCodeRedeemer"
+local previous = env[KEY] or env.__private_auto_code_redeemer
+env.__nightfall_settings_store = createSettingsStore(Config, {
+    encode = function(value) return game:GetService("HttpService"):JSONEncode(value) end,
+    decode = function(value) return game:GetService("HttpService"):JSONDecode(value) end,
+    read = type(readfile) == "function" and readfile or nil,
+    write = type(writefile) == "function" and writefile or nil,
+})
+local saved = env.__nightfall_settings_store:load() or {}
+if previous and previous.alive ~= false and not previous.closing and type(previous.snapshot) == "function" then
+    local ok, snapshot = pcall(previous.snapshot)
+    if ok and type(snapshot) == "table" then saved = snapshot end
+end
+local stopped = previous and type(previous.stop) == "function" and pcall(previous.stop)
+if previous and not stopped and type(previous) == "table" then
+    previous.alive = false
+    for _, connection in ipairs(previous.connections or {}) do pcall(connection.Disconnect, connection) end
+    for _, undo in ipairs(previous.restore or {}) do pcall(undo) end
+    for thread in pairs(previous.jobs or {}) do pcall(task.cancel, thread) end
+    for _, tween in pairs(previous.tweens or {}) do pcall(tween.Cancel, tween) end
+end
+for _, name in ipairs({GUI_NAME, "PrivateAutoCodeRedeemer"}) do
+    local oldGui = playerGui:FindFirstChild(name)
+    if oldGui then oldGui:Destroy() end
+end
+local state = {alive = true, connections = {}, jobs = {}, tweens = {}, restore = {},
+    width = saved.width or 390, height = saved.height or 600, collapsed = saved.collapsed == true,
+    x = saved.x, y = saved.y}
+env[KEY] = state
+state.submissionLedger = saved.submissionLedger or {}
+state.sizeMode = (saved.sizeMode == "small" or saved.sizeMode == "big") and saved.sizeMode or "medium"
+state.retypeSafety, state.retypeBatch = false, false
+state.showBackground = saved.showBackground ~= false
+local engine, refresh, fit, redemptionWebhook, ensureSetup, adminHelper, gui
+state.stop = function()
+    if not state.alive then return end
+    if state.persistSettings then state.persistSettings(true) end
+    if state.retypeReplay then state.retypeReplay:stop() end
+    state.alive = false
+    if redemptionWebhook then pcall(redemptionWebhook.stop, redemptionWebhook) end
+    if state.fps then pcall(state.fps.stop, state.fps) end
+    if adminHelper then pcall(adminHelper.stop, adminHelper) end
+    if engine then pcall(engine.stop, engine) end
+    for _, connection in ipairs(state.connections) do pcall(connection.Disconnect, connection) end
+    for _, undo in ipairs(state.restore) do pcall(undo) end
+    for thread in pairs(state.jobs) do pcall(task.cancel, thread) end
+    for _, tween in pairs(state.tweens) do pcall(tween.Cancel, tween) end
+    if gui and gui.Parent then gui:Destroy() end
+    if env[KEY] == state then env[KEY] = nil end
+end
+local notification, notificationRemote, codesScript, codeBox, codeButton, codesFlags
+local codesEnabled, buttonConnected, codeBoxReady = true, false, false
+local flight, readyReason = nil, "connecting to game..."
+local function connect(signal, callback)
+    local connection = signal:Connect(callback)
+    table.insert(state.connections, connection)
+    return connection
+end
+local function after(seconds, callback)
+    local thread
+    thread = task.delay(seconds, function()
+        state.jobs[thread] = nil
+        if state.alive then callback() end
+    end)
+    state.jobs[thread] = true
+    return thread
+end
+local function defer(callback)
+    local thread
+    thread = task.defer(function()
+        state.jobs[thread] = nil
+        if state.alive then callback() end
+    end)
+    state.jobs[thread] = true
+    return thread
+end
+local function cancelJob(thread)
+    if not thread then return end
+    state.jobs[thread] = nil
+    pcall(task.cancel, thread)
+end
+local function titleCase(value)
+    return (value:gsub("%a[%w']*", function(word) return word:sub(1, 1):upper() .. word:sub(2) end))
+end
+local function animate(item, properties, duration)
+    local old = state.tweens[item]
+    if old then old:Cancel() end
+    if state.fps and state.fps.enabled and not item:GetAttribute("nightfall_window_animation") then
+        state.tweens[item] = nil
+        for key, value in pairs(properties) do item[key] = value end
+        return
+    end
+    local tween = Tween:Create(item, TweenInfo.new(duration or 0.18, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), properties)
+    state.tweens[item] = tween
+    tween.Completed:Once(function() if state.tweens[item] == tween then state.tweens[item] = nil end end)
+    tween:Play()
+end
+local function make(class, parent, properties)
+    local object = Instance.new(class)
+    for key, value in pairs(properties or {}) do object[key] = value end
+    object.Parent = parent
+    return object
+end
+-- Arclight theme: black window, blue accent.
+Nightfall = {
+    -- Blue theme palette.
+    background = Color3.fromRGB(8, 18, 42),
+    sidebar = Color3.fromRGB(12, 24, 54),
+    card = Color3.fromRGB(14, 30, 68),
+    field = Color3.fromRGB(6, 14, 34),
+    raised = Color3.fromRGB(20, 42, 92),
+    raisedHover = Color3.fromRGB(32, 64, 134),
+    outline = Color3.fromRGB(58, 115, 215),
+    off = Color3.fromRGB(24, 46, 94),
+    offKnob = Color3.fromRGB(145, 175, 230),
+    muted = Color3.fromRGB(150, 180, 235),
+    white = Color3.fromRGB(242, 247, 255),
+    accent = Color3.fromRGB(56, 152, 255),
+    accentDeep = Color3.fromRGB(24, 98, 220),
+    highlight = Color3.fromRGB(115, 188, 255),
+    green = Color3.fromRGB(65, 211, 137),
+    red = Color3.fromRGB(248, 101, 91),
+}
+local accent, highlight, muted = Nightfall.accent, Nightfall.highlight, Nightfall.muted
+local white, cardColor, fieldColor = Nightfall.white, Nightfall.card, Nightfall.field
+local function mobileLayout()
+    return Input.TouchEnabled and not Input.KeyboardEnabled
+end
+local function fitScale(width, height, area)
+    local multiplier = ({small = 0.72, medium = 1, big = 1.35})[state.sizeMode] or 1
+    local limit = (mobileLayout() and 1 or 1) * multiplier
+    return math.min(limit, math.max(0.1, (area.X - 24) / width), math.max(0.1, (area.Y - 24) / height))
+end
+local function round(object, radius) make("UICorner", object, {CornerRadius = UDim.new(0, radius)}) end
+local function stroke(object, color, alpha)
+    return make("UIStroke", object, {Color = color, Transparency = alpha or 0.7, Thickness = 1})
+end
+local function text(parent, name, value, position, size, fontSize, color, bold)
+    return make("TextLabel", parent, {Name = name, Text = value, Position = position, Size = size,
+        Font = bold and Enum.Font.GothamSemibold or Enum.Font.GothamMedium, TextSize = fontSize + 2,
+        TextColor3 = color or white, BackgroundTransparency = 1, TextXAlignment = Enum.TextXAlignment.Left,
+        TextTruncate = Enum.TextTruncate.AtEnd})
+end
+local function button(parent, name, label, position, size)
+    local b = make("TextButton", parent, {Name = name, Text = label, Position = position, Size = size,
+        Font = Enum.Font.GothamSemibold, TextSize = 15, TextColor3 = white,
+        BackgroundColor3 = Nightfall.raised, AutoButtonColor = false, BorderSizePixel = 0})
+    round(b, (size.Y.Offset >= 30 and size.X.Offset >= 56) and math.floor(size.Y.Offset / 2) or 10)
+    local outline = stroke(b, Nightfall.outline, 0.35)
+    -- Christmas lights along the top edge (skipped on tiny square buttons).
+    if not (size.X.Scale == 0 and size.X.Offset < 56) then Nightfall.addLights(b) end
+    connect(b.MouseEnter, function()
+        if not b:GetAttribute("primary") then animate(b, {BackgroundColor3 = Nightfall.raisedHover}) end
+        animate(outline, {Transparency = 0})
+    end)
+    connect(b.MouseLeave, function()
+        if not b:GetAttribute("primary") then animate(b, {BackgroundColor3 = Nightfall.raised}) end
+        animate(outline, {Transparency = 0.35})
+    end)
+    return b
+end
+
+-- Solid blue "selected" look for a button (FPS Boost on, active size, Send).
+function Nightfall.primary(item, on)
+    item:SetAttribute("primary", on == true)
+    item.BackgroundColor3 = on and accent or Nightfall.raised
+    item.TextColor3 = white
+    local gradient = item:FindFirstChild("primary_gradient")
+    if not gradient then
+        gradient = make("UIGradient", item, {Name = "primary_gradient", Rotation = 0,
+            Color = ColorSequence.new(Color3.fromRGB(95, 180, 255), Color3.fromRGB(30, 110, 235))})
+    end
+    gradient.Enabled = on == true
+end
+
+-- Christmas lights: a string of bulbs along the top edge of a button, twinkling together.
+Nightfall.bulbs = {}
+Nightfall.lightColors = {Color3.fromRGB(255, 70, 70), Color3.fromRGB(80, 230, 110), Color3.fromRGB(255, 205, 70), Color3.fromRGB(90, 170, 255)}
+function Nightfall.addLights(parent)
+    do return end
+    local strand = make("Frame", parent, {Name = "xmas_lights", BackgroundTransparency = 1,
+        Position = UDim2.fromOffset(10, -3), Size = UDim2.new(1, -20, 0, 6), ZIndex = (parent.ZIndex or 1) + 2})
+    make("UIListLayout", strand, {FillDirection = Enum.FillDirection.Horizontal,
+        HorizontalFlex = Enum.UIFlexAlignment.SpaceEvenly, VerticalAlignment = Enum.VerticalAlignment.Center})
+    local count = 8
+    local offset = math.random(0, 3)
+    for i = 1, count do
+        local color = Nightfall.lightColors[(i + offset - 1) % #Nightfall.lightColors + 1]
+        local bulb = make("Frame", strand, {Name = "bulb", LayoutOrder = i, Size = UDim2.fromOffset(5, 5),
+            BackgroundColor3 = color, BorderSizePixel = 0, ZIndex = strand.ZIndex + 1})
+        round(bulb, 5)
+        make("UIStroke", bulb, {Color = color, Transparency = 0.6, Thickness = 2, ApplyStrokeMode = Enum.ApplyStrokeMode.Border})
+        Nightfall.bulbs[#Nightfall.bulbs + 1] = {bulb = bulb, phase = i * 0.9 + offset}
+    end
+end
+
+-- Snow: flakes drift down inside a window and wrap around. One shared loop drives every window.
+Nightfall.snowWindows = {}
+function Nightfall.addSnow(window)
+    do return end
+    local layer = make("Frame", window, {Name = "snow", Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1,
+        ClipsDescendants = true, ZIndex = 1, Active = false})
+    local flakes = {}
+    for _ = 1, 26 do
+        local size = math.random(2, 5)
+        local flake = make("Frame", layer, {Name = "flake", Size = UDim2.fromOffset(size, size), BorderSizePixel = 0,
+            BackgroundColor3 = Color3.new(1, 1, 1), BackgroundTransparency = math.random(15, 55) / 100,
+            Position = UDim2.fromScale(math.random(), math.random()), ZIndex = 1})
+        round(flake, size)
+        flakes[#flakes + 1] = {obj = flake, x = math.random(), y = math.random(),
+            speed = 0.05 + size * 0.018, sway = math.random() * 6.28, amp = 0.01 + math.random() * 0.015}
+    end
+    table.insert(Nightfall.snowWindows, {layer = layer, flakes = flakes})
+end
+do
+local snowClock, lightClock = 0, 0
+connect(RunService.RenderStepped, function(dt)
+    if not state.alive then return end
+    if state.fps and state.fps.enabled then return end -- respect FPS Boost
+    snowClock += dt
+    lightClock += dt
+    for _, entry in ipairs(Nightfall.snowWindows) do
+        if entry.layer.Parent and entry.layer.Parent.Visible then
+            for _, f in ipairs(entry.flakes) do
+                f.y += f.speed * dt
+                if f.y > 1.02 then f.y, f.x = -0.02, math.random() end
+                local x = f.x + math.sin(snowClock * 0.8 + f.sway) * f.amp
+                f.obj.Position = UDim2.fromScale(x, f.y)
+            end
+        end
+    end
+    if lightClock >= 0.12 then
+        lightClock = 0
+        for _, entry in ipairs(Nightfall.bulbs) do
+            if entry.bulb.Parent then
+                local glow = 0.2 + 0.8 * (math.sin(snowClock * 3 + entry.phase) * 0.5 + 0.5)
+                entry.bulb.BackgroundTransparency = 0.45 - glow * 0.45
+                local ring = entry.bulb:FindFirstChildOfClass("UIStroke")
+                if ring then ring.Transparency = 1 - glow * 0.6 end
+            end
+        end
+    end
+end)
+end
+
+-- Header logo: Arclight Redeemer picture (Roblox asset id). If it fails to load, the "X" letter mark is shown instead.
+Nightfall.logoRemote = "rbxthumb://type=Asset&id=112355446537490&w=150&h=150"
+
+-- Logo circle + Arclight title + subtitle, shared by every window header.
+function Nightfall.brand(parent, height, logoSize, titleSize, subtitleText)
+    local logo = make("Frame", parent, {Name = "logo",
+        Position = UDim2.fromOffset(16, math.floor((height - logoSize) / 2)),
+        Size = UDim2.fromOffset(logoSize, logoSize), BackgroundColor3 = Color3.fromRGB(10, 24, 58), BorderSizePixel = 0})
+    round(logo, logoSize)
+    stroke(logo, accent, 0).Thickness = 2
+    local mark = make("TextLabel", logo, {Name = "mark", Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1,
+        Text = "X", Font = Enum.Font.GothamBlack, TextScaled = true, TextColor3 = Color3.new(1, 1, 1), Visible = true, ZIndex = 2})
+    make("UITextSizeConstraint", mark, {MaxTextSize = math.floor(logoSize * 0.65), MinTextSize = 10})
+    make("UIGradient", mark, {Color = ColorSequence.new(Color3.fromRGB(170, 220, 255), Color3.fromRGB(35, 125, 255)), Rotation = 90})
+    local picture = make("ImageLabel", logo, {Name = "logo_image", Position = UDim2.fromOffset(3, 3),
+        Size = UDim2.new(1, -6, 1, -6), BackgroundTransparency = 1, Image = Nightfall.logoRemote,
+        ScaleType = Enum.ScaleType.Crop, Visible = false, ZIndex = 2})
+    round(picture, logoSize)
+    if picture.IsLoaded then
+        picture.Visible, mark.Visible = true, false
+    else
+        picture:GetPropertyChangedSignal("IsLoaded"):Once(function()
+            if picture.Parent and picture.IsLoaded then
+                picture.Visible, mark.Visible = true, false
+            end
+        end)
+    end
+    local dot = make("Frame", logo, {Name = "status_dot", AnchorPoint = Vector2.new(0.5, 0.5),
+        Position = UDim2.fromScale(0.85, 0.85), Size = UDim2.fromOffset(12, 12),
+        BackgroundColor3 = accent, BorderSizePixel = 0, ZIndex = 3})
+    round(dot, 6)
+    stroke(dot, Nightfall.background, 0).Thickness = 2
+    local textX = 16 + logoSize + 12
+    local bigTitle = titleSize + 4
+    local title = text(parent, "title", "XENTRIX CODE SNIPER",
+        UDim2.fromOffset(textX, math.floor(height / 2) - bigTitle - 1),
+        UDim2.new(1, -textX + 20, 0, bigTitle + 4), bigTitle, white, true)
+    title.Font = Enum.Font.GothamBold
+    title.TextScaled = true
+    make("UIGradient", title, {Rotation = 0, Color = ColorSequence.new(Color3.fromRGB(255, 255, 255), Color3.fromRGB(145, 205, 255))})
+    make("UITextSizeConstraint", title, {MinTextSize = 12, MaxTextSize = bigTitle})
+    local subtitle = text(parent, "subtitle", subtitleText,
+        UDim2.fromOffset(textX, math.floor(height / 2) + 3), UDim2.new(1, -textX - 4, 0, 18), 12, muted)
+    return subtitle, dot
+end
+
+
+Nightfall.menuBackground = "rbxthumb://type=Asset&id=81065537516932&w=420&h=420"
+Nightfall.backgrounds = {}
+
+-- Blue gradient wash behind a window plus a glowing header strip.
+function Nightfall.gradientBackground(window, headerHeight)
+    local wash = make("Frame", window, {Name = "gradient_bg", Size = UDim2.fromScale(1, 1),
+        BackgroundColor3 = Color3.new(1, 1, 1), BorderSizePixel = 0, ZIndex = 0})
+    make("UIGradient", wash, {Rotation = 62, Color = ColorSequence.new({
+        ColorSequenceKeypoint.new(0, Color3.fromRGB(20, 58, 135)),
+        ColorSequenceKeypoint.new(0.55, Color3.fromRGB(10, 28, 72)),
+        ColorSequenceKeypoint.new(1, Color3.fromRGB(5, 14, 38))})})
+    -- Menu background picture, dimmed so text stays readable.
+    local art = make("ImageLabel", window, {Name = "menu_background", Size = UDim2.fromScale(1, 1),
+        BackgroundTransparency = 1, Image = Nightfall.menuBackground, ImageColor3 = Color3.fromRGB(70, 150, 255), ImageTransparency = 0.55,
+        ScaleType = Enum.ScaleType.Crop, ZIndex = 0, Visible = state.showBackground})
+    round(art, 20)
+    table.insert(Nightfall.backgrounds, art)
+    Nightfall.addSnow(window)
+    local glow = make("Frame", window, {Name = "header_glow", Size = UDim2.new(1, 0, 0, headerHeight),
+        BackgroundColor3 = Color3.new(1, 1, 1), BackgroundTransparency = 0.82, BorderSizePixel = 0, ZIndex = 0})
+    make("UIGradient", glow, {Rotation = 0, Color = ColorSequence.new(Color3.fromRGB(56, 152, 255), Color3.fromRGB(18, 65, 165)),
+        Transparency = NumberSequence.new({NumberSequenceKeypoint.new(0, 0.15), NumberSequenceKeypoint.new(1, 0.65)})})
+    make("Frame", window, {Name = "header_line", Position = UDim2.fromOffset(0, headerHeight), Size = UDim2.new(1, 0, 0, 1),
+        BackgroundColor3 = Nightfall.accent, BackgroundTransparency = 0.8, BorderSizePixel = 0, ZIndex = 0})
+    local rng = Random.new(headerHeight * 31 + 7)
+    for _ = 1, 0 do
+        local size = rng:NextInteger(2, 4)
+        local star = make("Frame", window, {Name = "star", AnchorPoint = Vector2.new(0.5, 0.5),
+            Position = UDim2.fromScale(rng:NextNumber(0.04, 0.96), rng:NextNumber(0.04, 0.96)),
+            Size = UDim2.fromOffset(size, size), BackgroundColor3 = Color3.fromRGB(190, 225, 255),
+            BackgroundTransparency = rng:NextNumber(0.55, 0.88), BorderSizePixel = 0, ZIndex = 0})
+        round(star, size)
+    end
+end
+
+-- True when a press at input.Position may start dragging `container` (not over a button, text box or touch-scroll list).
+function Nightfall.freeToDrag(input, container)
+    if input.UserInputType ~= Enum.UserInputType.MouseButton1 and input.UserInputType ~= Enum.UserInputType.Touch then return false end
+    local ok, hits = pcall(playerGui.GetGuiObjectsAtPosition, playerGui, input.Position.X, input.Position.Y)
+    if not ok or type(hits) ~= "table" then return true end
+    for _, object in ipairs(hits) do
+        if object ~= container and object:IsDescendantOf(container) then
+            if object:IsA("GuiButton") or object:IsA("TextBox") then return false end
+            if object:IsA("ScrollingFrame") and input.UserInputType == Enum.UserInputType.Touch then return false end
+        end
+    end
+    return true
+end
+
+gui = make("ScreenGui", playerGui, {Name = GUI_NAME, ResetOnSpawn = false, IgnoreGuiInset = false,
+    DisplayOrder = 90, ZIndexBehavior = Enum.ZIndexBehavior.Sibling})
+state.gui = gui
+gui:SetAttribute("theme", "XENTRIX CODE SNIPER")
+state.history, state.historyRevision, state.tries = {}, 0, 0
+local ui = {pages = {}, nav = {}, orders = {}, stats = {}, sizeButtons = {}}
+local root = make("Frame", gui, {Name = "safe_area", Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1})
+local shadow = make("Frame", root, {Name = "shadow", BackgroundColor3 = Color3.new(0, 0, 0),
+    BackgroundTransparency = 0.55, BorderSizePixel = 0, ZIndex = 0})
+round(shadow, 22)
+local shadowScale = make("UIScale", shadow, {Scale = 1})
+local panel = make("CanvasGroup", root, {Name = "panel", Size = UDim2.fromOffset(state.width, state.height),
+    BackgroundColor3 = Nightfall.background, BackgroundTransparency = 0,
+    BorderSizePixel = 0, GroupTransparency = 1})
+round(panel, 20)
+local panelStroke = stroke(panel, Nightfall.outline, 0.2)
+Nightfall.gradientBackground(panel, 64)
+local scale = make("UIScale", panel, {Name = "ui_scale", Scale = 1})
+local header = make("Frame", panel, {Name = "header", Size = UDim2.new(1, -100, 0, 64),
+    BackgroundTransparency = 1, Active = true})
+ui.subtitle, ui.logoDot = Nightfall.brand(header, 64, 40, 16, "REDEEMER")
+header.title.Size = UDim2.new(1, -150, 0, header.title.Size.Y.Offset) -- leave room for FPS / ping
+local expand = button(panel, "expand", "-", UDim2.new(1, -88, 0, 16), UDim2.fromOffset(32, 32))
+local close = button(panel, "close", "×", UDim2.new(1, -48, 0, 16), UDim2.fromOffset(32, 32))
+expand.TextSize, close.TextSize = 22, 22
+ui.fpsLabel = text(panel, "fps_ping", "-- fps | --", UDim2.new(1, -96, 0, 16), UDim2.fromOffset(96, 32), 10, muted, true)
+ui.fpsLabel.AnchorPoint = Vector2.new(1, 0)
+ui.fpsLabel.TextXAlignment = Enum.TextXAlignment.Right
+ui.fpsLabel.ZIndex = 5
+expand.ZIndex, close.ZIndex = 5, 5
+local content = make("CanvasGroup", panel, {Name = "content", Position = UDim2.fromOffset(0, 64),
+    Size = UDim2.new(1, 0, 1, -64), BackgroundTransparency = 1})
+
+-- Page helpers (everything lives in the `ui` table to keep the script's local count low).
+function ui.setPage(name)
+    ui.page = name
+    for key, page in pairs(ui.pages) do page.Visible = key == name end
+    for key, item in pairs(ui.nav) do
+        local on = key == name
+        animate(item.button, {BackgroundTransparency = on and 0 or 1})
+        item.label.TextColor3 = on and white or muted
+        item.bar.BackgroundTransparency = on and 0 or 1
+    end
+end
+function ui.newPage(name)
+    local page = make("ScrollingFrame", content, {Name = "page_" .. name, Position = UDim2.fromOffset(12, 44),
+        Size = UDim2.new(1, -24, 1, -52), BackgroundTransparency = 1, BorderSizePixel = 0,
+        CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y,
+        ScrollingDirection = Enum.ScrollingDirection.Y, ScrollBarThickness = 3,
+        ScrollBarImageColor3 = Nightfall.outline, Visible = false})
+    make("UIListLayout", page, {Padding = UDim.new(0, 8), SortOrder = Enum.SortOrder.LayoutOrder})
+    make("UIPadding", page, {PaddingLeft = UDim.new(0, 2), PaddingRight = UDim.new(0, 6),
+        PaddingTop = UDim.new(0, 2), PaddingBottom = UDim.new(0, 8)})
+    ui.pages[name] = page
+    return page
+end
+function ui.nextOrder(page)
+    ui.orders[page] = (ui.orders[page] or 0) + 1
+    return ui.orders[page]
+end
+function ui.card(page, name, height)
+    local frame = make("Frame", page, {Name = name, Size = UDim2.new(1, 0, 0, height),
+        BackgroundColor3 = cardColor, BackgroundTransparency = 0.3, BorderSizePixel = 0, LayoutOrder = ui.nextOrder(page)})
+    round(frame, 14)
+    return frame, stroke(frame, Nightfall.outline, 0.3)
+end
+function ui.section(page, label)
+    local holder = make("Frame", page, {Name = "section_" .. (label:lower():gsub("%s", "_")),
+        Size = UDim2.new(1, 0, 0, 20), BackgroundTransparency = 1, LayoutOrder = ui.nextOrder(page)})
+    local mark = make("Frame", holder, {Name = "accent_bar", Position = UDim2.fromOffset(4, 4),
+        Size = UDim2.fromOffset(3, 12), BackgroundColor3 = accent, BorderSizePixel = 0})
+    round(mark, 2)
+    text(holder, "label", label, UDim2.fromOffset(15, 0), UDim2.new(1, -15, 1, 0), 9, muted, true)
+    return holder
+end
+local toggles = {}
+function ui.switch(parent, position, anchor, getter, setter)
+    local switch = make("TextButton", parent, {Name = "switch", Text = "", AnchorPoint = anchor or Vector2.zero,
+        Position = position, Size = UDim2.fromOffset(46, 24), BackgroundColor3 = Nightfall.off,
+        AutoButtonColor = false, BorderSizePixel = 0})
+    round(switch, 12)
+    local knob = make("Frame", switch, {Name = "knob", Position = UDim2.fromOffset(3, 3),
+        Size = UDim2.fromOffset(18, 18), BackgroundColor3 = Nightfall.offKnob, BorderSizePixel = 0})
+    round(knob, 9)
+    local last
+    local function update()
+        local on = getter() and true or false
+        if last == on then return end
+        last = on
+        switch:SetAttribute("on", on)
+        animate(switch, {BackgroundColor3 = on and accent or Nightfall.off})
+        animate(knob, {Position = UDim2.fromOffset(on and 25 or 3, 3),
+            BackgroundColor3 = on and Color3.fromRGB(8, 8, 10) or Nightfall.offKnob})
+    end
+    connect(switch.Activated, function()
+        setter(not getter())
+        if state.persistSettings then state.persistSettings() end
+    end)
+    table.insert(toggles, update)
+    return switch
+end
+function ui.row(card, name, label, y, getter, setter)
+    if y > 0 then
+        make("Frame", card, {Name = name .. "_divider", Position = UDim2.fromOffset(14, y),
+            Size = UDim2.new(1, -28, 0, 1), BackgroundColor3 = Nightfall.outline, BorderSizePixel = 0})
+    end
+    text(card, name .. "_label", label, UDim2.fromOffset(16, y), UDim2.new(1, -80, 0, 44), 14, white, true)
+    return ui.switch(card, UDim2.new(1, -14, 0, y + 22), Vector2.new(1, 0.5), getter, setter)
+end
+
+local clear, retypeButton, senderButton, fpsButton, adminButton
+local startSpamSubmitWorker
+
+-- Tab bar: Redeem / Feed / Tools / Settings.
+do
+    local tabs = make("Frame", content, {Name = "tabs", Position = UDim2.fromOffset(14, 4),
+        Size = UDim2.new(1, -28, 0, 34), BackgroundTransparency = 1})
+    make("Frame", tabs, {Name = "tabs_line", AnchorPoint = Vector2.new(0, 1), Position = UDim2.fromScale(0, 1),
+        Size = UDim2.new(1, 0, 0, 1), BackgroundColor3 = Nightfall.outline, BackgroundTransparency = 0.4, BorderSizePixel = 0})
+    for index, entry in ipairs({{"main", "Redeem"}, {"redeemed", "Feed"}, {"tools", "Tools"}, {"settings", "Settings"}}) do
+        local item = make("TextButton", tabs, {Name = "nav_" .. entry[1], Text = "",
+            Position = UDim2.new((index - 1) / 4, 2, 0, 0), Size = UDim2.new(0.25, -4, 1, -4),
+            BackgroundColor3 = Nightfall.raised, BackgroundTransparency = 1,
+            AutoButtonColor = false, BorderSizePixel = 0})
+        round(item, 10)
+        local bar = make("Frame", item, {Name = "bar", AnchorPoint = Vector2.new(0.5, 0),
+            Position = UDim2.new(0.5, 0, 1, 3), Size = UDim2.new(0.5, 0, 0, 2),
+            BackgroundColor3 = accent, BackgroundTransparency = 1, BorderSizePixel = 0})
+        round(bar, 1)
+        local label = text(item, "label", entry[2], UDim2.new(), UDim2.fromScale(1, 1), 11, muted, true)
+        label.TextXAlignment = Enum.TextXAlignment.Center
+        ui.nav[entry[1]] = {button = item, bar = bar, label = label}
+        connect(item.Activated, function() ui.setPage(entry[1]) end)
+    end
+end
+
+-- Button text feedback that restores itself.
+function ui.flash(object, message, seconds)
+    if not object:GetAttribute("base_text") then object:SetAttribute("base_text", object.Text) end
+    object.Text = message
+    local token = (object:GetAttribute("flash_token") or 0) + 1
+    object:SetAttribute("flash_token", token)
+    task.delay(seconds or 1.6, function()
+        if object.Parent and object:GetAttribute("flash_token") == token then
+            object.Text = object:GetAttribute("base_text") or object.Text
+        end
+    end)
+end
+
+-- Draggable value slider (0.05 steps) that keeps itself in sync through the shared toggle refresh.
+function ui.slider(card, name, label, y, minValue, maxValue, step, getter, setter, format)
+    make("Frame", card, {Name = name .. "_divider", Position = UDim2.fromOffset(14, y),
+        Size = UDim2.new(1, -28, 0, 1), BackgroundColor3 = Nightfall.outline, BorderSizePixel = 0})
+    text(card, name .. "_label", label, UDim2.fromOffset(16, y), UDim2.fromOffset(72, 44), 12, muted, true)
+    local track = make("TextButton", card, {Name = name .. "_track", Text = "", AutoButtonColor = false,
+        Position = UDim2.new(0, 92, 0, y + 18), Size = UDim2.new(1, -176, 0, 8),
+        BackgroundColor3 = Nightfall.raised, BorderSizePixel = 0})
+    round(track, 4)
+    local fill = make("Frame", track, {Name = "fill", Size = UDim2.fromScale(0, 1), BackgroundColor3 = accent, BorderSizePixel = 0})
+    round(fill, 4)
+    make("UIGradient", fill, {Color = ColorSequence.new(Color3.fromRGB(255, 255, 255), Color3.fromRGB(30, 110, 255))})
+    local knob = make("Frame", track, {Name = "knob", AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0, 0.5),
+        Size = UDim2.fromOffset(20, 20), BackgroundColor3 = white, BorderSizePixel = 0, ZIndex = 2})
+    round(knob, 10)
+    local valueLabel = text(card, name .. "_value", "", UDim2.new(1, -74, 0, y), UDim2.fromOffset(60, 44), 13, highlight, true)
+    valueLabel.TextXAlignment = Enum.TextXAlignment.Right
+    local function render()
+        local value = math.clamp(tonumber(getter()) or minValue, minValue, maxValue)
+        local fraction = (value - minValue) / (maxValue - minValue)
+        fill.Size, knob.Position = UDim2.fromScale(fraction, 1), UDim2.fromScale(fraction, 0.5)
+        valueLabel.Text = format(value)
+    end
+    local active
+    local function setFrom(x)
+        local fraction = math.clamp((x - track.AbsolutePosition.X) / math.max(track.AbsoluteSize.X, 1), 0, 1)
+        local value = minValue + fraction * (maxValue - minValue)
+        value = math.clamp(math.floor(value / step + 0.5) * step, minValue, maxValue)
+        setter(value)
+        render()
+    end
+    connect(track.InputBegan, function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            active = input
+            setFrom(input.Position.X)
+        end
+    end)
+    connect(Input.InputChanged, function(input)
+        if active and (input == active or (active.UserInputType == Enum.UserInputType.MouseButton1
+            and input.UserInputType == Enum.UserInputType.MouseMovement)) then setFrom(input.Position.X) end
+    end)
+    connect(Input.InputEnded, function(input)
+        if active and input == active then
+            active = nil
+            if state.persistSettings then state.persistSettings() end
+        end
+    end)
+    table.insert(toggles, render)
+    render()
+    return track
+end
+
+-- Main page (Redeem tab): status card, code field, COPY / CLEAR / REDEEM, listening + code switches.
+local dot, statusLabel, progressCount, preview, progressTrack, progressFill, amount, countHint
+local lastProgress, lastPartsRevision, lastProgressMode = -1, -1, nil
+do
+    local page = ui.newPage("main")
+    local card, cardStroke = ui.card(page, "status", 84)
+    cardStroke.Color, cardStroke.Transparency = accent, 0.1
+    local edge = make("Frame", card, {Name = "status_edge", Position = UDim2.fromOffset(0, 12),
+        Size = UDim2.fromOffset(3, 60), BackgroundColor3 = muted, BorderSizePixel = 0})
+    round(edge, 2)
+    dot = make("Frame", card, {Name = "dot", Position = UDim2.fromOffset(16, 19), Size = UDim2.fromOffset(10, 10),
+        BackgroundColor3 = muted, BorderSizePixel = 0})
+    round(dot, 5)
+    connect(dot:GetPropertyChangedSignal("BackgroundColor3"), function() edge.BackgroundColor3 = dot.BackgroundColor3 end)
+    statusLabel = text(card, "message", "Connecting To Game...", UDim2.fromOffset(34, 10),
+        UDim2.new(1, -150, 0, 26), 14, accent, true)
+    local pill = make("Frame", card, {Name = "connection", AnchorPoint = Vector2.new(1, 0),
+        Position = UDim2.new(1, -12, 0, 12), Size = UDim2.fromOffset(104, 24), BackgroundColor3 = fieldColor,
+        BorderSizePixel = 0})
+    round(pill, 12) stroke(pill, accent, 0.4)
+    ui.connDot = make("Frame", pill, {Name = "dot", Position = UDim2.fromOffset(12, 9), Size = UDim2.fromOffset(6, 6),
+        BackgroundColor3 = muted, BorderSizePixel = 0})
+    round(ui.connDot, 3)
+    ui.connLabel = text(pill, "label", "Connecting...", UDim2.fromOffset(24, 0), UDim2.new(1, -28, 1, 0), 9, muted, true)
+    ui.statusSub = text(card, "sub", "", UDim2.fromOffset(34, 38), UDim2.new(1, -48, 0, 16), 9, muted)
+    progressTrack = make("Frame", card, {Name = "progress_track", Position = UDim2.fromOffset(14, 64),
+        Size = UDim2.new(1, -28, 0, 4), BackgroundColor3 = Nightfall.raised, BorderSizePixel = 0,
+        ClipsDescendants = true})
+    round(progressTrack, 2)
+    progressFill = make("Frame", progressTrack, {Name = "fill", Size = UDim2.fromScale(0, 1),
+        BackgroundColor3 = Color3.new(1, 1, 1), BorderSizePixel = 0})
+    round(progressFill, 2)
+    make("UIGradient", progressFill, {Color = ColorSequence.new(Nightfall.accentDeep, Nightfall.highlight)})
+
+    -- CODE field (shows the collected parts / code).
+    local codeCard = ui.card(page, "code_card", 80)
+    text(codeCard, "caption", "CODE", UDim2.fromOffset(16, 6), UDim2.new(1, -32, 0, 16), 9, muted, true)
+    local field = make("Frame", codeCard, {Name = "collected_preview", Position = UDim2.fromOffset(12, 26),
+        Size = UDim2.new(1, -24, 0, 42), BackgroundColor3 = fieldColor, BorderSizePixel = 0})
+    round(field, 10) stroke(field, Nightfall.outline, 0.3)
+    preview = text(field, "preview", "Waiting For Parts...", UDim2.fromOffset(16, 0), UDim2.new(1, -136, 1, 0), 14, muted, true)
+    preview.Font = Enum.Font.Code
+    progressCount = make("TextLabel", field, {Name = "progress_count", AnchorPoint = Vector2.new(1, 0.5),
+        Position = UDim2.new(1, -8, 0.5, 0), Size = UDim2.fromOffset(0, 24), AutomaticSize = Enum.AutomaticSize.X,
+        BackgroundColor3 = Nightfall.raised, Text = "0 Parts", Font = Enum.Font.GothamSemibold, TextSize = 13,
+        TextColor3 = muted, BorderSizePixel = 0})
+    round(progressCount, 8)
+    make("UIPadding", progressCount, {PaddingLeft = UDim.new(0, 10), PaddingRight = UDim.new(0, 10)})
+
+    -- COPY / CLEAR / REDEEM row.
+    local row = make("Frame", page, {Name = "action_row", Size = UDim2.new(1, 0, 0, 46), BackgroundTransparency = 1,
+        LayoutOrder = ui.nextOrder(page)})
+    local redeemBg = make("Frame", row, {Name = "redeem_bg", Position = UDim2.new(0.6, 4, 0, 0),
+        Size = UDim2.new(0.4, -4, 1, 0), BackgroundColor3 = Color3.new(1, 1, 1), BorderSizePixel = 0})
+    round(redeemBg, 10)
+    make("UIGradient", redeemBg, {Rotation = 0, Color = ColorSequence.new(highlight, accent)})
+    local copyButton = button(row, "copy", "COPY", UDim2.new(0, 0, 0, 0), UDim2.new(0.3, -4, 1, 0))
+    clear = button(row, "clear", "CLEAR", UDim2.new(0.3, 2, 0, 0), UDim2.new(0.3, -4, 1, 0))
+    retypeButton = button(row, "retype", "REDEEM", UDim2.new(0.6, 4, 0, 0), UDim2.new(0.4, -4, 1, 0))
+    retypeButton.BackgroundTransparency = 1
+    retypeButton.ZIndex = 2
+    retypeButton:SetAttribute("primary", true)
+    copyButton.TextSize, clear.TextSize, retypeButton.TextSize = 13, 13, 13
+    connect(copyButton.Activated, function()
+        local value = state.lastAnswer or (state.history and state.history[1] and state.history[1].code)
+        local clip = setclipboard or toclipboard or (Clipboard and Clipboard.set)
+        if not value or value == "" then ui.flash(copyButton, "None") return end
+        if type(clip) ~= "function" then ui.flash(copyButton, "No Clip") return end
+        ui.flash(copyButton, pcall(clip, tostring(value)) and "Copied" or "Failed")
+    end)
+    connect(clear.Activated, function()
+        state.submissionLedger, state.retypeSafety = {}, false
+        engine:clear(true)
+    end)
+
+    -- LISTENING
+    ui.section(page, "LISTENING")
+    local listening = ui.card(page, "listening", 88)
+    ui.row(listening, "auto_redeem", "Auto Redeem", 0,
+        function() return engine and engine.enabled or false end,
+        function(v) engine:setEnabled(v) if v then ensureSetup() end end)
+    ui.row(listening, "auto_mode", "Auto Mode", 44,
+        function() return engine and engine.autoMode or false end,
+        function(v)
+            engine:setAutoMode(v)
+            if v then ensureSetup() end
+        end)
+
+    -- CODE
+    ui.section(page, "CODE")
+    local automation = ui.card(page, "automation", 132)
+    ui.row(automation, "auto_part_guesser", "Auto Part Guesser", 0,
+        function() return engine and engine.guess or false end, function(v) engine:setGuess(v) end)
+    ui.row(automation, "spam_submit", "Spam Submit (Code Tab)", 44,
+        function() return state.spamSubmit == true end,
+        function(v)
+            state.spamSubmit = v == true
+            if state.spamSubmit then
+                ensureSetup()
+                startSpamSubmitWorker()
+            end
+        end)
+    ui.row(automation, "blacklist_filter", "Blacklist Filter", 88,
+        function() return engine and engine.blacklistOn ~= false end,
+        function(v) if engine then engine.blacklistOn = v end end)
+
+    ui.section(page, "PARTS")
+    local parts = ui.card(page, "parts", 88)
+    ui.row(parts, "parts_mode", "Parts Mode", 0,
+        function() return engine and engine.partsMode or false end, function(v) engine:setPartsMode(v) end)
+    make("Frame", parts, {Name = "parts_divider", Position = UDim2.fromOffset(14, 44),
+        Size = UDim2.new(1, -28, 0, 1), BackgroundColor3 = Nightfall.outline, BorderSizePixel = 0})
+    countHint = text(parts, "parts_label", "Guessing Each Part", UDim2.fromOffset(16, 44),
+        UDim2.new(1, -140, 0, 44), 13, muted)
+    local minus = button(parts, "minus", "−", UDim2.new(1, -102, 0, 52), UDim2.fromOffset(28, 28))
+    amount = text(parts, "amount", "3", UDim2.new(1, -74, 0, 52), UDim2.fromOffset(32, 28), 14, highlight, true)
+    amount.TextXAlignment = Enum.TextXAlignment.Center
+    local plus = button(parts, "plus", "+", UDim2.new(1, -42, 0, 52), UDim2.fromOffset(28, 28))
+    connect(minus.Activated, function() engine:setAmount(engine.amount - 1) end)
+    connect(plus.Activated, function() engine:setAmount(engine.amount + 1) end)
+end
+
+-- Redeemed page: live list of every code sent this session.
+do
+    local page = ui.newPage("redeemed")
+    local summary = ui.card(page, "summary", 52)
+    ui.summary = text(summary, "summary", "0 Redeemed · 0 Tries", UDim2.fromOffset(16, 0),
+        UDim2.new(1, -112, 1, 0), 14, white, true)
+    local clearList = button(summary, "clear_list", "Clear List", UDim2.new(1, -92, 0, 12), UDim2.fromOffset(80, 28))
+    clearList.TextSize = 14
+    connect(clearList.Activated, function()
+        state.history = {}
+        state.historyRevision += 1
+        if refresh then refresh() end
+    end)
+    local statsCard = ui.card(page, "stats_card", 64)
+    local stats = make("Frame", statsCard, {Name = "stats", Position = UDim2.fromOffset(12, 9),
+        Size = UDim2.new(1, -24, 0, 46), BackgroundTransparency = 1})
+    make("UIListLayout", stats, {FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 8),
+        SortOrder = Enum.SortOrder.LayoutOrder})
+    for index, entry in ipairs({{"sent", "SENT"}, {"reply", "REPLY"}, {"tries", "TRIES"}, {"fps", "FPS"}, {"ping", "PING"}}) do
+        local box = make("Frame", stats, {Name = entry[1], Size = UDim2.new(1 / 5, -7, 1, 0),
+            BackgroundColor3 = fieldColor, BorderSizePixel = 0, LayoutOrder = index})
+        round(box, 10) stroke(box, Nightfall.outline, 0.3)
+        text(box, "caption", entry[2], UDim2.fromOffset(10, 6), UDim2.new(1, -20, 0, 14), 10, muted, true)
+        ui.stats[entry[1]] = text(box, "value", (entry[1] == "tries" and "0") or ((entry[1] == "fps" or entry[1] == "ping") and "--" or "—"), UDim2.fromOffset(10, 22),
+            UDim2.new(1, -20, 0, 18), 13, white, true)
+    end
+    local function syncHeaderStats()
+        if ui.fpsLabel then ui.fpsLabel.Text = ui.stats.fps.Text .. " fps | " .. ui.stats.ping.Text end
+    end
+    connect(ui.stats.fps:GetPropertyChangedSignal("Text"), syncHeaderStats)
+    connect(ui.stats.ping:GetPropertyChangedSignal("Text"), syncHeaderStats)
+    local empty = ui.card(page, "empty", 52)
+    ui.empty = empty
+    local emptyLabel = text(empty, "label", "No Codes Sent Yet", UDim2.new(), UDim2.fromScale(1, 1), 13, muted)
+    emptyLabel.TextXAlignment = Enum.TextXAlignment.Center
+end
+function ui.renderHistory()
+    local page = ui.pages.redeemed
+    for _, child in ipairs(page:GetChildren()) do
+        if child:GetAttribute("history_entry") then child:Destroy() end
+    end
+    local redeemed = 0
+    for _, entry in ipairs(state.history) do
+        if entry.outcome == "success" then redeemed += 1 end
+    end
+    ui.summary.Text = redeemed .. " Redeemed · " .. state.tries .. (state.tries == 1 and " Try" or " Tries")
+    ui.empty.Visible = #state.history == 0
+    local tags = {success = {"Redeemed", Nightfall.green}, definite = {"Rejected", Nightfall.red},
+        ["local"] = {"Not Sent", muted}, uncertain = {"Unclear", highlight}, pending = {"Sending", accent}}
+    for index, entry in ipairs(state.history) do
+        if index > 40 then break end
+        local tag = tags[entry.outcome] or tags.uncertain
+        local row = make("Frame", page, {Name = "entry", Size = UDim2.new(1, 0, 0, 46),
+            BackgroundColor3 = cardColor, BorderSizePixel = 0, LayoutOrder = 10 + index})
+        row:SetAttribute("history_entry", true)
+        round(row, 12) stroke(row, Nightfall.outline, 0.3)
+        local code = text(row, "code", entry.code, UDim2.fromOffset(14, 6), UDim2.new(1, -112, 0, 18), 13, white, true)
+        code.Font = Enum.Font.Code
+        text(row, "reply", entry.message, UDim2.fromOffset(14, 25), UDim2.new(1, -112, 0, 14), 10, muted)
+        local label = text(row, "tag", tag[1], UDim2.new(1, -98, 0, 0), UDim2.fromOffset(86, 46), 11, tag[2], true)
+        label.TextXAlignment = Enum.TextXAlignment.Right
+    end
+end
+
+-- Tools page: Sender, FPS Boost, and the extra tool windows.
+do
+    local page = ui.newPage("tools")
+    ui.section(page, "ACTIONS")
+    local actions = ui.card(page, "actions", 60)
+    senderButton = button(actions, "sender", "Sender", UDim2.fromOffset(12, 12), UDim2.new(0.5, -18, 0, 36))
+    fpsButton = button(actions, "fps_boost", "FPS Boost", UDim2.new(0.5, 6, 0, 12), UDim2.new(0.5, -18, 0, 36))
+    connect(fpsButton:GetAttributeChangedSignal("on"), function()
+        Nightfall.primary(fpsButton, fpsButton:GetAttribute("on") == true)
+    end)
+end
+
+-- Settings page: window size, credit.
+function ui.syncSize()
+    for key, item in pairs(ui.sizeButtons) do Nightfall.primary(item, key == state.sizeMode) end
+end
+do
+    local page = ui.newPage("settings")
+    ui.section(page, "WINDOW")
+    local sizeCard = ui.card(page, "window", 56)
+    text(sizeCard, "size_label", "Window Size", UDim2.fromOffset(16, 0), UDim2.new(1, -170, 1, 0), 14, white, true)
+    local segment = make("Frame", sizeCard, {Name = "sizes", AnchorPoint = Vector2.new(1, 0.5),
+        Position = UDim2.new(1, -14, 0.5, 0), Size = UDim2.fromOffset(132, 28), BackgroundTransparency = 1})
+    make("UIListLayout", segment, {FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 6),
+        SortOrder = Enum.SortOrder.LayoutOrder})
+    for index, entry in ipairs({{"small", "S"}, {"medium", "M"}, {"big", "L"}}) do
+        local item = button(segment, "size_" .. entry[1], entry[2], UDim2.new(), UDim2.fromOffset(40, 28))
+        item.LayoutOrder = index
+        ui.sizeButtons[entry[1]] = item
+        connect(item.Activated, function()
+            if state.closing then return end
+            state.sizeMode = entry[1]
+            gui:SetAttribute("size_mode", state.sizeMode)
+            ui.syncSize()
+            if fit then fit(true, 0.18) end
+            if state.persistSettings then state.persistSettings() end
+        end)
+    end
+    ui.syncSize()
+    local backgroundCard = ui.card(page, "background", 44)
+    ui.row(backgroundCard, "menu_background", "Menu Background", 0,
+        function() return state.showBackground end,
+        function(v)
+            state.showBackground = v == true
+            for _, art in ipairs(Nightfall.backgrounds) do art.Visible = state.showBackground end
+        end)
+    local toolsPage = ui.pages.tools
+    ui.section(toolsPage, "MORE TOOLS")
+    local tools = ui.card(toolsPage, "tools", 48)
+    local function linkRow(name, label, y)
+        local item = make("TextButton", tools, {Name = name, Text = "", Position = UDim2.fromOffset(0, y),
+            Size = UDim2.new(1, 0, 0, 48), BackgroundColor3 = Nightfall.raised, BackgroundTransparency = 1,
+            AutoButtonColor = false, BorderSizePixel = 0})
+        round(item, 14)
+        text(item, "label", label, UDim2.fromOffset(16, 0), UDim2.new(1, -50, 1, 0), 14, white, true)
+        local arrow = text(item, "arrow", "›", UDim2.new(1, -34, 0, 0), UDim2.fromOffset(20, 48), 20, muted)
+        arrow.TextXAlignment = Enum.TextXAlignment.Right
+        connect(item.MouseEnter, function() animate(item, {BackgroundTransparency = 0.5}) end)
+        connect(item.MouseLeave, function() animate(item, {BackgroundTransparency = 1}) end)
+        return item
+    end
+    adminButton = linkRow("admin_abuse_helper", "Admin Abuse Helper", 0)
+    ui.section(page, "ABOUT")
+    local about = ui.card(page, "about", 64)
+    text(about, "name", "XENTRIX CODE SNIPER", UDim2.fromOffset(16, 11), UDim2.new(1, -32, 0, 20), 14, white, true)
+    text(about, "maker", "REDEEMER", UDim2.fromOffset(16, 33), UDim2.new(1, -32, 0, 18), 12, accent, true)
+end
+ui.setPage("main")
+
+-- Local announcement testing.
+local senderShadow = make("Frame", root, {Name = "sender_shadow", Visible = false,
+    BackgroundColor3 = Color3.new(0, 0, 0), BackgroundTransparency = 0.65,
+    BorderSizePixel = 0, ZIndex = 99})
+round(senderShadow, 20)
+local senderShadowScale = make("UIScale", senderShadow, {Scale = 1})
+local senderWindow = make("CanvasGroup", root, {Name = "announcement_sender", Visible = false,
+    Size = UDim2.fromOffset(370, 300), BackgroundColor3 = Nightfall.background,
+    BackgroundTransparency = 0, BorderSizePixel = 0, ZIndex = 100})
+round(senderWindow, 20) stroke(senderWindow, Nightfall.outline, 0.2)
+Nightfall.gradientBackground(senderWindow, 66)
+senderWindow:SetAttribute("theme", "XENTRIX CODE SNIPER")
+local senderScale = make("UIScale", senderWindow, {Scale = 1})
+local senderHeader = make("Frame", senderWindow, {Name = "header", Size = UDim2.new(1, -108, 0, 66),
+    BackgroundTransparency = 1, Active = true})
+Nightfall.brand(senderHeader, 66, 38, 15, "Announcement Sender")
+local senderExpand = button(senderWindow, "expand", "−", UDim2.new(1, -88, 0, 17), UDim2.fromOffset(32, 32))
+senderExpand.TextSize = 22
+local senderClose = button(senderWindow, "close", "×", UDim2.new(1, -48, 0, 17), UDim2.fromOffset(32, 32))
+senderClose.TextSize = 22
+local senderBody = make("CanvasGroup", senderWindow, {Name = "body", Position = UDim2.fromOffset(0, 66),
+    Size = UDim2.new(1, 0, 1, -66), BackgroundTransparency = 1})
+local announcementBox = make("TextBox", senderBody, {Name = "message", Position = UDim2.fromOffset(22, 10),
+    Size = UDim2.new(1, -44, 0, 130), BackgroundColor3 = fieldColor,
+    BackgroundTransparency = 0, Text = "", PlaceholderText = "Type An Announcement...",
+    PlaceholderColor3 = muted, TextColor3 = white, TextSize = 17, Font = Enum.Font.GothamMedium,
+    TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top,
+    TextWrapped = true, MultiLine = true, ClearTextOnFocus = false, BorderSizePixel = 0})
+round(announcementBox, 12)
+do
+    local outline = stroke(announcementBox, Nightfall.outline, 0.2)
+    connect(announcementBox.Focused, function() animate(outline, {Color = accent, Transparency = 0}) end)
+    connect(announcementBox.FocusLost, function() animate(outline, {Color = Nightfall.outline, Transparency = 0.2}) end)
+end
+make("UIPadding", announcementBox, {PaddingTop = UDim.new(0, 12), PaddingBottom = UDim.new(0, 12),
+    PaddingLeft = UDim.new(0, 12), PaddingRight = UDim.new(0, 12)})
+local senderStatus = text(senderBody, "status", "Shown Only On Your Screen", UDim2.fromOffset(23, 149),
+    UDim2.new(1, -46, 0, 20), 11, muted)
+local send = button(senderBody, "send", "Send", UDim2.new(1, -110, 1, -52), UDim2.fromOffset(88, 32))
+Nightfall.primary(send, true)
+for _, item in ipairs({senderWindow, senderShadow, senderBody}) do item:SetAttribute("nightfall_window_animation", true) end
+local senderPosition = saved.senderPosition
+local senderPointer, senderClosing = nil, false
+local senderCollapsed, senderEpoch = saved.senderCollapsed == true, 0
+local function fitSender(smooth, duration)
+    if state.closing or senderClosing then return end
+    local usable = root.AbsoluteSize
+    if usable.X < 10 or usable.Y < 10 then return end
+    local height = senderCollapsed and 66 or 300
+    local factor = fitScale(370, height, usable)
+    senderScale.Scale, senderShadowScale.Scale = factor, factor
+    if not senderPosition then
+        local proposedX = (state.x or 12) + state.width * scale.Scale + 18
+        local x = proposedX + 370 * factor + 12 <= usable.X and proposedX or (usable.X - 370 * factor) / 2
+        senderPosition = Vector2.new(x, state.y or (usable.Y - 300 * factor) / 2)
+    end
+    senderPosition = Vector2.new(
+        math.clamp(senderPosition.X, 12, math.max(12, usable.X - 370 * factor - 12)),
+        math.clamp(senderPosition.Y, 12, math.max(12, usable.Y - height * factor - 12)))
+    local position = UDim2.fromOffset(senderPosition.X, senderPosition.Y)
+    local size = UDim2.fromOffset(370, height)
+    if smooth then animate(senderWindow, {Position = position, Size = size}, duration or 0.12)
+    else senderWindow.Position, senderWindow.Size = position, size end
+    senderShadow.Visible = senderWindow.Visible
+    local shadowPosition = position + UDim2.fromOffset(0, 5)
+    if smooth then animate(senderShadow, {Position = shadowPosition, Size = size}, duration or 0.12)
+    else senderShadow.Position, senderShadow.Size = shadowPosition, size end
+    senderExpand.Text = senderCollapsed and "+" or "−"
+    senderWindow:SetAttribute("collapsed", senderCollapsed)
+end
+connect(senderButton.Activated, function()
+    if state.closing then return end
+    ensureSetup()
+    senderEpoch += 1
+    senderClosing = false
+    senderWindow.Visible = true
+    senderWindow.GroupTransparency = 1
+    senderShadow.BackgroundTransparency = 1
+    senderBody.Visible, senderBody.GroupTransparency = not senderCollapsed, 0
+    fitSender(false)
+    animate(senderWindow, {GroupTransparency = 0}, 0.22)
+    animate(senderShadow, {BackgroundTransparency = 0.65}, 0.22)
+end)
+connect(senderClose.Activated, function()
+    if senderClosing or state.closing then return end
+    senderEpoch += 1
+    local version = senderEpoch
+    senderClosing = true
+    announcementBox:ReleaseFocus()
+    senderPointer = nil
+    animate(senderWindow, {GroupTransparency = 1, Size = senderWindow.Size - UDim2.fromOffset(12, 12),
+        Position = senderWindow.Position + UDim2.fromOffset(6 * senderScale.Scale, 6 * senderScale.Scale)}, 0.22)
+    animate(senderShadow, {BackgroundTransparency = 1, Size = senderWindow.Size - UDim2.fromOffset(12, 12),
+        Position = senderWindow.Position + UDim2.fromOffset(6 * senderScale.Scale, 6 * senderScale.Scale + 5)}, 0.22)
+    after(0.24, function()
+        if senderEpoch ~= version then return end
+        senderWindow.Visible = false
+        senderShadow.Visible = false
+        senderClosing = false
+        fitSender(false)
+    end)
+end)
+connect(senderExpand.Activated, function()
+    if senderClosing or state.closing then return end
+    senderEpoch += 1
+    local version = senderEpoch
+    senderCollapsed = not senderCollapsed
+    announcementBox:ReleaseFocus()
+    if senderCollapsed then
+        animate(senderBody, {GroupTransparency = 1}, 0.12)
+        after(0.13, function() if senderEpoch == version then senderBody.Visible = false end end)
+    else
+        senderBody.Visible, senderBody.GroupTransparency = true, 1
+        after(0.12, function()
+            if senderEpoch == version then animate(senderBody, {GroupTransparency = 0}, 0.24) end
+        end)
+    end
+    fitSender(true, 0.36)
+end)
+function ui.beginSenderDrag(input)
+    if senderClosing or state.closing then return end
+    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+        senderPointer = {input = input, start = input.Position, position = senderPosition}
+    end
+end
+connect(senderHeader.InputBegan, ui.beginSenderDrag)
+connect(senderWindow.InputBegan, function(input)
+    if Nightfall.freeToDrag(input, senderWindow) then ui.beginSenderDrag(input) end
+end)
+connect(Input.InputChanged, function(input)
+    if not senderPointer then return end
+    local mouse = senderPointer.input.UserInputType == Enum.UserInputType.MouseButton1
+    if (mouse and input.UserInputType ~= Enum.UserInputType.MouseMovement) or (not mouse and input ~= senderPointer.input) then return end
+    local delta = input.Position - senderPointer.start
+    senderPosition = senderPointer.position + Vector2.new(delta.X, delta.Y)
+    fitSender(true)
+end)
+connect(Input.InputEnded, function(input) if senderPointer and senderPointer.input == input then senderPointer = nil end end)
+connect(Input.WindowFocusReleased, function() senderPointer = nil end)
+connect(root:GetPropertyChangedSignal("AbsoluteSize"), function() if senderWindow.Visible then fitSender(false) end end)
+local sendNumber = 0
+connect(send.Activated, function()
+    if senderClosing or state.closing then return end
+    local message = announcementBox.Text:match("^%s*(.-)%s*$")
+    if message == "" then senderStatus.Text = "Type A Message First" return end
+    if not notificationRemote or not notificationRemote:IsDescendantOf(ReplicatedStorage) then
+        senderStatus.Text = "Announcement Event Unavailable" return
+    end
+    if type(firesignal) ~= "function" then senderStatus.Text = "Firesignal Is Required" return end
+    sendNumber += 1
+    local id = "nightfall-local-test:" .. tostring(os.clock()) .. ":" .. sendNumber
+    local ok = pcall(firesignal, notificationRemote.OnClientEvent, message, 4, nil, "Top", Config.SammyUserId, id, false)
+    senderStatus.Text = ok and "Sent Locally" or "Could Not Send The Local Test"
+    if ok then announcementBox.Text = "" end
+end)
+
+local toolRows = {}
+local updateToolRows
+local toolWindows = {}
+local function makeToolWindow(name, title, size)
+    local windowShadow = make("Frame", root, {Name = name .. "_shadow", Visible = false,
+        BackgroundColor3 = Color3.new(0, 0, 0), BackgroundTransparency = 0.65,
+        BorderSizePixel = 0, ZIndex = 119})
+    round(windowShadow, 20)
+    local shadowScale = make("UIScale", windowShadow, {Scale = 1})
+    local window = make("CanvasGroup", root, {Name = name, Visible = false,
+        Size = UDim2.fromOffset(size.X, size.Y), BackgroundColor3 = Nightfall.background,
+        BackgroundTransparency = 0, GroupTransparency = 1, BorderSizePixel = 0, ZIndex = 120})
+    round(window, 20) stroke(window, Nightfall.outline, 0.2)
+    Nightfall.gradientBackground(window, 62)
+    window:SetAttribute("theme", "XENTRIX CODE SNIPER")
+    local header = make("Frame", window, {Name = "header", Size = UDim2.new(1, -108, 0, 62),
+        BackgroundTransparency = 1, Active = true, ZIndex = 121})
+    Nightfall.brand(header, 62, 36, 15, title)
+    local collapseButton = button(window, "expand", "−", UDim2.new(1, -90, 0, 15), UDim2.fromOffset(32, 32))
+    collapseButton.ZIndex = 122 collapseButton.TextSize = 22
+    local closeButton = button(window, "close", "×", UDim2.new(1, -50, 0, 15), UDim2.fromOffset(32, 32))
+    closeButton.ZIndex = 122 closeButton.TextSize = 22
+    local body = make("CanvasGroup", window, {Name = "body", Position = UDim2.fromOffset(18, 62),
+        Size = UDim2.new(1, -36, 1, -74), BackgroundTransparency = 1, ZIndex = 121})
+    for _, item in ipairs({window, windowShadow, body}) do item:SetAttribute("nightfall_window_animation", true) end
+    local windowScale = make("UIScale", window, {Scale = 1})
+    local position, pointer, closing, collapsed, epoch = nil, nil, false, false, 0
+    local function hide()
+        epoch += 1
+        closing, pointer = false, nil
+        window.Visible, windowShadow.Visible = false, false
+    end
+    toolWindows[#toolWindows + 1] = {window = window, shadow = windowShadow, hide = hide}
+    local function place(smooth, duration)
+        local area = root.AbsoluteSize
+        if area.X < 10 or area.Y < 10 then return end
+        local height = collapsed and 62 or size.Y
+        local factor = fitScale(size.X, height, area)
+        windowScale.Scale, shadowScale.Scale = factor, factor
+        position = position or Vector2.new((area.X - size.X * factor) / 2, (area.Y - size.Y * factor) / 2)
+        position = Vector2.new(math.clamp(position.X, 12, math.max(12, area.X - size.X * factor - 12)),
+            math.clamp(position.Y, 12, math.max(12, area.Y - height * factor - 12)))
+        local at, dimensions = UDim2.fromOffset(position.X, position.Y), UDim2.fromOffset(size.X, height)
+        if smooth then
+            animate(window, {Position = at, Size = dimensions}, duration or 0.12)
+            animate(windowShadow, {Position = at + UDim2.fromOffset(0, 5), Size = dimensions}, duration or 0.12)
+        else
+            window.Position, window.Size = at, dimensions
+            windowShadow.Position, windowShadow.Size = at + UDim2.fromOffset(0, 5), dimensions
+        end
+        collapseButton.Text = collapsed and "+" or "−"
+        window:SetAttribute("collapsed", collapsed)
+    end
+    local function open()
+        if state.closing then return end
+        for _, other in ipairs(toolWindows) do
+            if other.window ~= window then other.hide() end
+        end
+        epoch += 1 closing, pointer = false, nil
+        local bodyTween = state.tweens[body]
+        if bodyTween then bodyTween:Cancel() state.tweens[body] = nil end
+        window.Visible, windowShadow.Visible = true, true
+        body.Visible, body.GroupTransparency = not collapsed, 0
+        place(false)
+        local dimensions, at = window.Size, window.Position
+        window.Size, window.Position = dimensions - UDim2.fromOffset(12, 12), at + UDim2.fromOffset(6 * windowScale.Scale, 6 * windowScale.Scale)
+        window.GroupTransparency, windowShadow.BackgroundTransparency = 1, 1
+        animate(window, {GroupTransparency = 0, Position = at, Size = dimensions}, 0.24)
+        animate(windowShadow, {BackgroundTransparency = 0.65}, 0.24)
+        updateToolRows()
+    end
+    local function close()
+        if closing or not window.Visible then return end
+        epoch += 1 local version = epoch closing, pointer = true, nil
+        for _, box in ipairs(body:QueryDescendants("TextBox")) do box:ReleaseFocus() end
+        animate(window, {GroupTransparency = 1, Size = window.Size - UDim2.fromOffset(12, 12),
+            Position = window.Position + UDim2.fromOffset(6 * windowScale.Scale, 6 * windowScale.Scale)}, 0.22)
+        animate(windowShadow, {BackgroundTransparency = 1}, 0.22)
+        after(0.24, function()
+            if version ~= epoch then return end
+            window.Visible, windowShadow.Visible, closing = false, false, false
+            place(false)
+        end)
+    end
+    connect(closeButton.Activated, close)
+    connect(collapseButton.Activated, function()
+        if closing or state.closing then return end
+        window.GroupTransparency, windowShadow.BackgroundTransparency = 0, 0.65
+        epoch += 1 local version = epoch collapsed = not collapsed
+        if collapsed then
+            animate(body, {GroupTransparency = 1}, 0.12)
+            after(0.13, function() if version == epoch then body.Visible = false end end)
+        else
+            body.Visible, body.GroupTransparency = true, 1
+            after(0.12, function() if version == epoch then animate(body, {GroupTransparency = 0}, 0.24) end end)
+        end
+        place(true, 0.36)
+    end)
+    local function beginDrag(input)
+        if closing or state.closing then return end
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            window.GroupTransparency, windowShadow.BackgroundTransparency = 0, 0.65
+            pointer = {input = input, start = input.Position, position = position or Vector2.zero}
+        end
+    end
+    connect(header.InputBegan, beginDrag)
+    connect(window.InputBegan, function(input)
+        if Nightfall.freeToDrag(input, window) then beginDrag(input) end
+    end)
+    connect(Input.InputChanged, function(input)
+        if not pointer then return end
+        local mouse = pointer.input.UserInputType == Enum.UserInputType.MouseButton1
+        if (mouse and input.UserInputType ~= Enum.UserInputType.MouseMovement) or (not mouse and input ~= pointer.input) then return end
+        local delta = input.Position - pointer.start
+        position = pointer.position + Vector2.new(delta.X, delta.Y) place(true)
+    end)
+    connect(Input.InputEnded, function(input) if pointer and pointer.input == input then pointer = nil end end)
+    connect(Input.WindowFocusReleased, function() pointer = nil end)
+    connect(root:GetPropertyChangedSignal("AbsoluteSize"), function() if window.Visible and not closing then place(false) end end)
+    return window, body, open
+end
+local function toolToggle(parent, name, label, y, getter, setter)
+    local row = make("Frame", parent, {Name = name, Position = UDim2.fromOffset(0, y),
+        Size = UDim2.new(1, 0, 0, 42), BackgroundTransparency = 1, ZIndex = 122})
+    text(row, "label", label, UDim2.fromOffset(24, 9), UDim2.new(1, -108, 0, 24), 13, white, true)
+    local switch = make("TextButton", row, {Name = "switch", Text = "", Position = UDim2.new(1, -70, 0, 9),
+        Size = UDim2.fromOffset(46, 24), BackgroundColor3 = Nightfall.off,
+        AutoButtonColor = false, BorderSizePixel = 0, ZIndex = 123})
+    round(switch, 12)
+    local knob = make("Frame", switch, {Name = "knob", Position = UDim2.fromOffset(3, 3),
+        Size = UDim2.fromOffset(18, 18), BackgroundColor3 = Nightfall.offKnob, BorderSizePixel = 0, ZIndex = 124})
+    round(knob, 9)
+    switch:SetAttribute("nightfall_window_animation", true)
+    knob:SetAttribute("nightfall_window_animation", true)
+    local lastOn
+    local function update()
+        local on = getter() == true
+        if on == lastOn then return end
+        switch:SetAttribute("on", on)
+        local trackColor = on and accent or Nightfall.off
+        local knobProperties = {Position = UDim2.fromOffset(on and 25 or 3, 3),
+            BackgroundColor3 = on and white or Nightfall.offKnob}
+        if lastOn == nil then
+            switch.BackgroundColor3 = trackColor
+            knob.Position, knob.BackgroundColor3 = knobProperties.Position, knobProperties.BackgroundColor3
+        else
+            animate(switch, {BackgroundColor3 = trackColor}, 0.18)
+            animate(knob, knobProperties, 0.18)
+        end
+        lastOn = on
+    end
+    update()
+    connect(switch.Activated, function()
+        setter(not (getter() == true)) update()
+        if state.persistSettings then state.persistSettings() end
+    end)
+    toolRows[#toolRows + 1] = update
+    return row
+end
+local function toolSection(parent, name, y, height)
+    local section = make("Frame", parent, {Name = name, Position = UDim2.fromOffset(12, y),
+        Size = UDim2.new(1, -24, 0, height), BackgroundColor3 = cardColor,
+        BorderSizePixel = 0, ZIndex = 0})
+    round(section, 14) stroke(section, Nightfall.outline, 0.3)
+    return section
+end
+local function toolDivider(parent, name, y, inset)
+    inset = inset or 24
+    return make("Frame", parent, {Name = name, Position = UDim2.fromOffset(inset, y),
+        Size = UDim2.new(1, -inset * 2, 0, 1), BackgroundColor3 = Nightfall.outline,
+        BorderSizePixel = 0, ZIndex = 1})
+end
+updateToolRows = function()
+    for _, update in ipairs(toolRows) do pcall(update) end
+end
+local adminWindow, adminBody, openAdminWindow = makeToolWindow("admin_abuse_helper_window", "Admin Abuse Helper", Vector2.new(390, 270))
+local adminStatus = text(adminBody, "status", "Local Helper Off", UDim2.fromOffset(12, 0), UDim2.new(1, -24, 0, 24), 12, highlight, true)
+toolDivider(adminBody, "status_divider", 26, 12)
+toolSection(adminBody, "helper_options_panel", 30, 126)
+toolDivider(adminBody, "auto_buy_divider", 72)
+toolDivider(adminBody, "anti_ragdoll_divider", 114)
+toolDivider(adminBody, "footer_divider", 160, 12)
+local helperRuntimeLoaded = false
+local function loadHelperRuntime()
+    if helperRuntimeLoaded then return end
+    local controls, authority, impactSignal
+    local ok = pcall(function()
+        local controllers = ReplicatedStorage:FindFirstChild("Controllers")
+        local controller = controllers and controllers:FindFirstChild("CharacterController")
+        if controller then controls = require(controller).Controls end
+        local shared = ReplicatedStorage:FindFirstChild("Shared")
+        local module = shared and shared:FindFirstChild("ServerAuthority")
+        if module then authority = require(module).isEnabled end
+    end)
+    if not ok then return end
+    helperRuntimeLoaded = true
+    -- Observe the existing combat remote. Reading Start's upvalues avoids
+    -- creating or guessing an obfuscated remote name through Net.
+    pcall(function()
+        local read = (type(getupvalues) == "function" and getupvalues) or (debug and debug.getupvalues)
+        local controllers = ReplicatedStorage:FindFirstChild("Controllers")
+        local module = controllers and controllers:FindFirstChild("CombatController")
+        if not read or not module then return end
+        local combat = require(module)
+        if type(combat.Start) ~= "function" then return end
+        local values = read(combat.Start)
+        if type(values) ~= "table" then return end
+        local remote
+        for _, value in pairs(values) do
+            if typeof(value) == "Instance" and value:IsA("RemoteEvent") then
+                if remote then return end -- Never guess between unrelated events.
+                remote = value
+            end
+        end
+        if remote then impactSignal = remote.OnClientEvent end
+    end)
+    if adminHelper then adminHelper:setRuntime(controls, authority, impactSignal) end
+end
+adminHelper = createAdminHelper(player, RunService, saved.adminAbuse, function(h)
+    if adminStatus then adminStatus.Text = h.status end
+    if state.persistSettings then state.persistSettings() end
+end,
+    {camera = workspace.CurrentCamera})
+toolToggle(adminBody, "auto_buy", "Auto Buy Brainrots", 30,
+    function() return adminHelper and adminHelper.autoBuy end,
+    function(v) if adminHelper then adminHelper:setAutoBuy(v) end end)
+toolToggle(adminBody, "anti_ragdoll", "Anti-Ragdoll", 72,
+    function() return adminHelper and adminHelper.antiRagdoll end,
+    function(v) if adminHelper then if v then loadHelperRuntime() end adminHelper:setAntiRagdoll(v) end end)
+toolToggle(adminBody, "lock_position", "Lock Position (Input)", 114,
+    function() return adminHelper and adminHelper.lockPosition end,
+    function(v) if adminHelper then if v then loadHelperRuntime() end adminHelper:setLockPosition(v) end end)
+local adminInfo = text(adminBody, "info", "Locks Your Movement. Hits Can Still Push You.", UDim2.fromOffset(12, 166),
+    UDim2.new(1, -24, 0, 24), 11, muted)
+adminInfo.Size = UDim2.new(1, -68, 0, 24)
+connect(adminButton.Activated, openAdminWindow)
+
+-- Drag, resize and collapse.
+local handles = {}
+for _, corner in ipairs({"top_right", "bottom_right"}) do
+    local h = make("TextButton", panel, {Name = "resize_" .. corner, Text = corner == "bottom_right" and "◢" or "",
+        Position = corner == "top_right" and UDim2.new(1, -18, 0, 0) or UDim2.new(1, -18, 1, -18),
+        Size = UDim2.fromOffset(18, 18), BackgroundTransparency = 1, TextColor3 = accent,
+        TextTransparency = 0.3, TextSize = 12, AutoButtonColor = false, ZIndex = 20})
+    handles[corner] = h
+end
+fit = function(smooth, duration)
+    if not state.alive or state.closing then return end
+    local usable = root.AbsoluteSize
+    if usable.X < 10 or usable.Y < 10 then return end
+    local mobile = mobileLayout()
+    if not mobile then
+        state.width = math.clamp(state.width, 340, math.max(340, math.min(760, usable.X - 24)))
+        state.height = math.clamp(state.height, 440, math.max(440, math.min(760, usable.Y - 24)))
+    end
+    local w = state.collapsed and 360 or (mobile and math.min(state.width, 540) or state.width)
+    local h = state.collapsed and 64 or (mobile and math.min(state.height, 470) or state.height)
+    local factor = fitScale(w, h, usable)
+    scale.Scale, shadowScale.Scale = factor, factor
+    local keepX, keepY = math.min(140, w * factor * 0.5), math.min(64 * factor, h * factor)
+    state.x = math.clamp(state.x or (usable.X - w * factor) / 2, keepX - w * factor, usable.X - keepX)
+    state.y = math.clamp(state.y or (usable.Y - h * factor) / 2, 0, math.max(0, usable.Y - keepY))
+    local props = {Position = UDim2.fromOffset(state.x, state.y), Size = UDim2.fromOffset(w, h)}
+    if smooth then animate(panel, props, duration or 0.12)
+    else for key, value in pairs(props) do panel[key] = value end end
+    local shadowProps = {Position = props.Position + UDim2.fromOffset(0, 5), Size = props.Size}
+    if smooth then animate(shadow, shadowProps, duration or 0.12)
+    else for key, value in pairs(shadowProps) do shadow[key] = value end end
+    for _, handle in pairs(handles) do handle.Visible = not state.collapsed and not mobile end
+    expand.Text = state.collapsed and "SHOW" or "-"
+    expand.TextSize = state.collapsed and 12 or 22
+    expand.Size = state.collapsed and UDim2.fromOffset(60, 32) or UDim2.fromOffset(32, 32)
+    expand.Position = state.collapsed and UDim2.new(1, -116, 0, 16) or UDim2.new(1, -88, 0, 16)
+    gui:SetAttribute("collapsed", state.collapsed)
+    gui:SetAttribute("mobile_layout", mobile)
+end
+local pointer
+local function beginPointer(input, mode)
+    if input.UserInputType ~= Enum.UserInputType.MouseButton1 and input.UserInputType ~= Enum.UserInputType.Touch then return end
+    pointer = {input = input, mode = mode, start = input.Position, x = state.x, y = state.y,
+        width = state.width, height = state.height, factor = scale.Scale}
+    animate(panelStroke, {Transparency = 0})
+end
+panel.Active = true
+connect(header.InputBegan, function(input) beginPointer(input, "move") end)
+connect(panel.InputBegan, function(input)
+    if Nightfall.freeToDrag(input, panel) then beginPointer(input, "move") end
+end)
+for mode, handle in pairs(handles) do connect(handle.InputBegan, function(input) beginPointer(input, mode) end) end
+connect(Input.InputChanged, function(input)
+    if not pointer then return end
+    local mouse = pointer.input.UserInputType == Enum.UserInputType.MouseButton1
+    if (mouse and input.UserInputType ~= Enum.UserInputType.MouseMovement) or (not mouse and input ~= pointer.input) then return end
+    local delta = input.Position - pointer.start
+    if pointer.mode == "move" then state.x, state.y = pointer.x + delta.X, pointer.y + delta.Y
+    else
+        state.width = pointer.width + delta.X / pointer.factor
+        if pointer.mode == "top_right" then
+            state.height = math.clamp(pointer.height - delta.Y / pointer.factor, 440, 760)
+            state.y = pointer.y + (pointer.height - state.height) * pointer.factor
+        else state.height = pointer.height + delta.Y / pointer.factor end
+    end
+    fit(pointer.mode ~= "move")
+end)
+local function endPointer() pointer = nil animate(panelStroke, {Transparency = 0.2}) end
+connect(Input.InputEnded, function(input) if pointer and pointer.input == input then endPointer() end end)
+connect(Input.WindowFocusReleased, endPointer)
+connect(root:GetPropertyChangedSignal("AbsoluteSize"), function() fit(false) end)
+local windowEpoch = 0
+local function setCollapsed(value)
+    windowEpoch += 1
+    local version = windowEpoch
+    state.collapsed = value
+    if value then
+        animate(content, {GroupTransparency = 1}, 0.12)
+        after(0.13, function()
+            if windowEpoch == version then content.Visible = false end
+        end)
+    else
+        content.Visible = true
+        content.GroupTransparency = 1
+        after(0.12, function()
+            if windowEpoch == version then animate(content, {GroupTransparency = 0}, 0.24) end
+        end)
+    end
+    if refresh then refresh() end
+    fit(true, 0.36)
+end
+connect(expand.Activated, function() setCollapsed(not state.collapsed) end)
+
+local function resolve(rootObject, names)
+    local current = rootObject
+    for _, name in ipairs(names) do
+        current = current and current:FindFirstChild(name)
+        if not current then return nil end
+    end
+    return current
+end
+
+local boxActiveConnection
+local function refreshCodeObjects()
+    local box = resolve(playerGui, {"Codes", "Codes", "CodeRedeem", "TextBox"})
+    local confirm = resolve(playerGui, {"Codes", "Codes", "Confirm"})
+    if not box or not box:IsA("TextBox") or not confirm or not confirm:IsA("GuiButton") then
+        if boxActiveConnection then boxActiveConnection:Disconnect() boxActiveConnection = nil end
+        codeBox, codeButton, buttonConnected, codeBoxReady = nil, nil, false, false
+        return
+    end
+    if confirm ~= codeButton then buttonConnected = false end
+    if box ~= codeBox then
+        if boxActiveConnection then boxActiveConnection:Disconnect() end
+        codeBox = box
+        codeBoxReady = box.Active
+        boxActiveConnection = connect(box:GetPropertyChangedSignal("Active"), function()
+            if box ~= codeBox then return end
+            codeBoxReady = false
+            if not box.Active then return end
+            defer(function()
+                if box ~= codeBox or not box.Active then return end
+                codeBoxReady = true
+                if flight and flight.box == box then
+                    local missed = flight
+                    flight = nil
+                    local ok, err = pcall(missed.callback, false, "Game Reply Not Captured")
+                    if not ok then warn("Arclight: " .. tostring(err)) end
+                end
+                if engine then engine:wake() end
+            end)
+        end)
+    end
+    codeButton = confirm
+end
+-- Manual Spam Submit: repeatedly activates the game's own Confirm button
+-- for the code currently typed in the native Codes tab. It never invents codes,
+-- bypasses server checks, or overlaps an Auto Redeem submission.
+state.spamSubmit = false
+local spamSubmitWorkerRunning = false
+startSpamSubmitWorker = function()
+    if spamSubmitWorkerRunning then return end
+    spamSubmitWorkerRunning = true
+    task.spawn(function()
+        while state.alive and state.spamSubmit do
+            local box, confirm = codeBox, codeButton
+            if box and box.Parent and confirm and confirm.Parent and box.Active
+                and not flight and box.Text and box.Text:match("%S")
+                and type(firesignal) == "function" then
+                pcall(firesignal, confirm.Activated)
+            end
+            -- Fastest safe client loop: yield one scheduler cycle so Roblox can process
+            -- the button event and server response. A zero-wait tight loop would
+            -- freeze the client; network latency and server cooldowns are external.
+            task.wait()
+        end
+        spamSubmitWorkerRunning = false
+        if state.alive and state.spamSubmit then startSpamSubmitWorker() end
+    end)
+end
+
+local function adapterReady()
+    if state.retypeBatch then return false, "Retyping Recent Announcements..." end
+    if not notificationRemote or not notificationRemote:IsDescendantOf(ReplicatedStorage) then
+        return false, readyReason or "Waiting For The Announcement Event"
+    end
+    if not notification or not state.responsesConnected then return false, "Response Listener Unavailable" end
+    if type(firesignal) ~= "function" or type(getconnections) ~= "function" then return false, "Executor Needs Firesignal And Getconnections" end
+    if not codesEnabled then return false, "Codes Are Disabled By The Game" end
+    if flight or (engine and engine.pending) then return false, "Waiting For The Game To Finish" end
+    if not codeBox or not codeBox.Parent or not codeButton or not codeButton.Parent then refreshCodeObjects() end
+    if not codeBox or not codeButton then return false, "Waiting For The Game's Code Box" end
+    if not codeBox.Active or not codeBoxReady then return false, "Waiting For The Game To Finish" end
+    if not buttonConnected then
+        buttonConnected = #getconnections(codeButton.Activated) > 0
+        if not buttonConnected then return false, "Waiting For The Confirm Button" end
+    end
+    return true
+end
+refresh = function()
+    if not engine or not state.alive then return end
+    if updateToolRows then updateToolRows() end
+    for _, update in ipairs(toggles) do update() end
+    amount.Text = tostring(engine.amount)
+    amount.TextTransparency = engine.partsMode and 0 or 0.55
+    countHint.Text = engine.partsMode and "Parts Required"
+        or (engine.guess and "Guessing Each Part" or "Single Code")
+    statusLabel.Text = titleCase(engine.status)
+    local collected = #engine.parts
+    local target = engine.partsMode and engine.amount or 1
+    local shown = math.min(collected, target)
+    local fraction = math.clamp(shown / target, 0, 1)
+    local unknownTotal = engine.guess or engine.autoWaiting
+    progressCount.Text = engine.autoWaiting and "Armed" or (engine.guess
+        and (collected .. (collected == 1 and " Part" or " Parts"))
+        or (engine.partsMode and (shown .. " / " .. target .. " Parts")
+        or (shown .. " / 1 Code")))
+    if lastPartsRevision ~= engine.partsRevision then
+        lastPartsRevision = engine.partsRevision
+        preview.Text = collected > 0 and table.concat(engine.parts, " + ")
+            or (engine.autoWaiting and "Waiting For Sammy..." or "Waiting For Parts...")
+        preview.TextColor3 = collected > 0 and highlight or muted
+    end
+    local mode = unknownTotal and ((engine.pending and not engine.halted) and "Checking" or "Waiting") or "Parts"
+    local static = state.fps and state.fps.enabled
+    local modeKey = mode .. (static and "Static" or "Animated")
+    if lastProgressMode ~= modeKey then
+        lastProgressMode, lastProgress = modeKey, -1
+        local old = state.tweens[progressFill]
+        if old then old:Cancel() state.tweens[progressFill] = nil end
+        progressFill.Position = UDim2.fromScale(0, 0)
+        progressFill.Visible = mode ~= "Waiting"
+        if mode == "Checking" then
+            progressFill.Size = UDim2.fromScale(0.22, 1)
+            if not static then
+                local sweep = Tween:Create(progressFill, TweenInfo.new(0.65, Enum.EasingStyle.Sine,
+                    Enum.EasingDirection.InOut, -1, true), {Position = UDim2.fromScale(0.78, 0)})
+                state.tweens[progressFill] = sweep
+                sweep:Play()
+            end
+        else progressFill.Size = UDim2.fromScale(0, 1) end
+    end
+    if mode == "Parts" and lastProgress ~= fraction then
+        lastProgress = fraction
+        if fraction == 0 then
+            if state.tweens[progressFill] then state.tweens[progressFill]:Cancel() end
+            progressFill.Size = UDim2.fromScale(0, 1)
+        else animate(progressFill, {Size = UDim2.fromScale(fraction, 1)}, 0.14) end
+    end
+    progressTrack:SetAttribute("collected", collected)
+    progressTrack:SetAttribute("target", unknownTotal and -1 or target)
+    progressTrack:SetAttribute("fraction", unknownTotal and -1 or fraction)
+    progressTrack:SetAttribute("activity", mode)
+    local live = (engine.enabled or engine.autoMode) and true or false
+    dot.BackgroundColor3 = live and accent or muted
+    statusLabel.TextColor3 = live and accent or muted
+    ui.stats.sent.Text = state.lastSent or "—"
+    ui.stats.reply.Text = state.lastReply or "—"
+    ui.stats.tries.Text = tostring(state.tries or 0)
+    if ui.lastHistory ~= state.historyRevision then
+        ui.lastHistory = state.historyRevision
+        ui.renderHistory()
+    end
+    local connected = notificationRemote ~= nil and state.responsesConnected == true
+    ui.connLabel.Text = connected and "Connected" or "Connecting..."
+    if ui.statusSub then
+        ui.statusSub.Text = tostring(engine.amount or 3) .. " parts · auto redeem " .. (engine.enabled and "on" or "off")
+            .. " · " .. (connected and "remote hook" or "connecting")
+    end
+    ui.connDot.BackgroundColor3 = connected and Nightfall.green or muted
+    ui.logoDot.BackgroundColor3 = connected and accent or muted
+    ui.subtitle.Text = state.collapsed and statusLabel.Text or "REDEEMER"
+    gui:SetAttribute("enabled", engine.enabled)
+    gui:SetAttribute("auto_mode", engine.autoMode)
+    gui:SetAttribute("auto_waiting", engine.autoWaiting)
+    gui:SetAttribute("parts_collected", #engine.parts)
+    gui:SetAttribute("status", engine.status)
+    gui:SetAttribute("last_response", engine.lastResponse)
+    gui:SetAttribute("last_submitted", engine.lastSubmitted)
+    gui:SetAttribute("submissions", engine.submissions or 0)
+    gui:SetAttribute("ready", notificationRemote ~= nil and state.responsesConnected == true)
+    gui:SetAttribute("submission_method", "Button")
+    gui:SetAttribute("collection_latency_ms", (engine.lastLatency or 0) * 1000)
+end
+local refreshQueued = false
+local function requestRefresh()
+    if state.persistSettings then state.persistSettings() end
+    if refreshQueued or not state.alive then return end
+    refreshQueued = true
+    defer(function()
+        refreshQueued = false
+        if state.alive then refresh() end
+    end)
+end
+local webhookHttp = game:GetService("HttpService")
+local webhookRequest = type(request) == "function" and request
+    or (type(http_request) == "function" and http_request)
+    or (type(syn) == "table" and type(syn.request) == "function" and syn.request)
+local webhookRecognizer
+local function recognizeWebhookReward(message)
+    if not webhookRecognizer then
+        local animalsData
+        pcall(function()
+            local datas = ReplicatedStorage:FindFirstChild("Datas")
+            local animals = datas and datas:FindFirstChild("Animals")
+            if animals then animalsData = require(animals) end
+        end)
+        webhookRecognizer = createWebhookRewardRecognizer(animalsData)
+    end
+    return webhookRecognizer(message)
+end
+redemptionWebhook = createRedemptionWebhook(Config, {
+    defer = defer, cancel = cancelJob, now = os.clock, request = webhookRequest,
+    encode = function(payload) return webhookHttp:JSONEncode(payload) end,
+    recognizeReward = recognizeWebhookReward,
+    changed = function(w)
+        gui:SetAttribute("webhook_status", w.status)
+        gui:SetAttribute("webhook_enabled", Config.WebhookEnabled == true)
+        gui:SetAttribute("webhook_posts", w.postedCount)
+        gui:SetAttribute("webhook_failures", w.failedCount)
+    end,
+}, saved.webhook)
+state.webhook = redemptionWebhook
+gui:SetAttribute("webhook_status", redemptionWebhook.status)
+gui:SetAttribute("webhook_enabled", Config.WebhookEnabled == true)
+local function submitCode(code, callback)
+    local box, confirm = codeBox, codeButton
+    local record = {at = os.clock(), outcome = "pending",
+        replay = state.retypeSafety and state.retypeReplay and state.retypeReplay.generation or nil}
+    state.submissionLedger[code] = record
+    local entry = {code = code, outcome = "pending", message = "Sending..."}
+    state.lastSent, state.tries = code, (state.tries or 0) + 1
+    local function completed(success, message)
+        local lower = tostring(message or ""):lower()
+        if success then record.outcome = "success"
+        elseif lower == "textbox rejected the code" or lower == "confirm button could not be activated" then record.outcome = "local"
+        elseif lower:find("invalid code", 1, true) or lower:find("code is invalid", 1, true)
+            or (lower:find("already", 1, true) and lower:find("redeem", 1, true))
+            or lower:find("expired", 1, true) or lower:find("sold out", 1, true)
+            or lower:find("please wait", 1, true) or lower:find("cooldown", 1, true)
+            or lower:find("too fast", 1, true) or lower:find("try again later", 1, true) then record.outcome = "definite"
+        else record.outcome = "uncertain" end
+        local reply = tostring(message or "")
+        entry.outcome, entry.message = record.outcome, reply ~= "" and reply or "No Reply"
+        state.lastReply = success and "Success" or (reply ~= "" and reply or "No Reply")
+        state.historyRevision += 1
+        requestRefresh()
+        callback(success, message)
+    end
+    flight = {callback = completed, box = box, code = code}
+    box.Text = code
+    if box.Text ~= code then flight = nil completed(false, "Textbox Rejected The Code") return end
+    -- Zero added client-side submit delay: write the code and trigger the native
+    -- Confirm listener immediately. History/UI work is deferred until afterward.
+    -- Roblox network/server latency cannot be set to zero from a LocalScript.
+    local ok = pcall(firesignal, confirm.Activated)
+    if not ok then flight = nil completed(false, "Confirm Button Could Not Be Activated") end
+    defer(function()
+        table.insert(state.history, 1, entry)
+        while #state.history > 60 do table.remove(state.history) end
+        state.historyRevision += 1
+        requestRefresh()
+    end)
+end
+engine = createEngine(Config, {
+    now = os.clock, after = after, defer = defer, cancel = cancelJob,
+    changed = requestRefresh, ready = adapterReady,
+    clearTextbox = function()
+        if codeBox and codeBox.Parent and codeBox.Active and not flight then codeBox.Text = "" end
+    end,
+    submit = submitCode,
+    skipReplayCode = function(code) return state.skipReplayCode and state.skipReplayCode(code) end,
+}, saved)
+state.engine = engine
+state.fps = createFPSController(function(f)
+    if not state.alive then return end
+    fpsButton.Text = f.busy and "Boosting..." or (f.enabled and "FPS Boost On" or "FPS Boost")
+    fpsButton:SetAttribute("on", f.enabled)
+    gui:SetAttribute("fps_boost", f.enabled)
+    gui:SetAttribute("fps_boost_busy", f.busy)
+    gui:SetAttribute("fps_textures_removed", f.textures)
+    gui:SetAttribute("fps_properties_changed", f.changedProperties)
+    gui:SetAttribute("fps_tracks_stopped", f.stoppedTracks)
+    refresh()
+    if state.persistSettings then state.persistSettings() end
+end)
+connect(fpsButton.Activated, function() state.fps:setEnabled(not state.fps.enabled) end)
+-- Live performance counters (client frame rate + Roblox network round-trip estimate).
+do
+    local frameCount, elapsed, fpsValue = 0, 0, 0
+    local counterClock = 0
+    connect(RunService.RenderStepped, function(dt)
+        if not state.alive then return end
+        frameCount += 1
+        elapsed += dt
+        counterClock += dt
+        if elapsed >= 0.75 then
+            fpsValue = math.floor(frameCount / math.max(elapsed, 0.001) + 0.5)
+            frameCount, elapsed = 0, 0
+        end
+        if counterClock >= 0.5 then
+            counterClock = 0
+            if ui.stats.fps and ui.stats.fps.Parent then ui.stats.fps.Text = tostring(fpsValue) end
+            local pingMs
+            local ok, value = pcall(function() return player:GetNetworkPing() * 1000 end)
+            if ok and type(value) == "number" then pingMs = math.floor(value + 0.5) end
+            if ui.stats.ping and ui.stats.ping.Parent then
+                ui.stats.ping.Text = pingMs and (tostring(pingMs) .. " ms") or "N/A"
+            end
+        end
+    end)
+end
+state.config = Config
+state.snapshot = function()
+    local snapshot = engine:snapshot()
+    snapshot.fpsBoost = state.fps.enabled
+    snapshot.webhook = redemptionWebhook and redemptionWebhook:snapshot() or {}
+    snapshot.submissionLedger = state.submissionLedger
+    snapshot.adminAbuse = adminHelper and adminHelper:snapshot() or {}
+    snapshot.width, snapshot.height, snapshot.x, snapshot.y = state.width, state.height, state.x, state.y
+    snapshot.collapsed = state.collapsed
+    snapshot.sizeMode = state.sizeMode
+    snapshot.showBackground = state.showBackground
+    snapshot.senderPosition, snapshot.senderCollapsed = senderPosition, senderCollapsed
+    snapshot.senderOpen = senderWindow.Visible and not senderClosing
+    return snapshot
+end
+connect(close.Activated, function()
+    if state.closing then return end
+    if state.persistSettings then state.persistSettings(true) end
+    state.closing = true
+    engine:stop()
+    if adminHelper then adminHelper:stop() end
+    pointer, senderPointer = nil, nil
+    announcementBox:ReleaseFocus()
+    for _, connection in ipairs(state.connections) do connection:Disconnect() end
+    local targetSize = panel.Size - UDim2.fromOffset(12, 12)
+    local targetPosition = panel.Position + UDim2.fromOffset(6 * scale.Scale, 6 * scale.Scale)
+    animate(panel, {GroupTransparency = 1, Size = targetSize, Position = targetPosition}, 0.22)
+    animate(shadow, {BackgroundTransparency = 1, Size = targetSize,
+        Position = targetPosition + UDim2.fromOffset(0, 5)}, 0.22)
+    if senderWindow.Visible then animate(senderWindow, {GroupTransparency = 1}, 0.18) end
+    if senderShadow.Visible then animate(senderShadow, {BackgroundTransparency = 1}, 0.18) end
+    for _, tool in ipairs(toolWindows) do
+        if tool.window.Visible then animate(tool.window, {GroupTransparency = 1}, 0.18) end
+        if tool.shadow.Visible then animate(tool.shadow, {BackgroundTransparency = 1}, 0.18) end
+    end
+    after(0.24, state.stop)
+end)
+connect(gui.Destroying, function() if state.alive then state.stop() end end)
+local objectRefreshQueued = false
+connect(playerGui.DescendantAdded, function(child)
+    if child.Name == "Codes" or child.Name == "TextBox" or child.Name == "Confirm" then
+        if objectRefreshQueued then return end
+        objectRefreshQueued = true
+        defer(function()
+            objectRefreshQueued = false
+            if state.alive then refreshCodeObjects() engine:wake() end
+        end)
+    end
+end)
+
+state.settingsRestoring = true
+state.skipReplayCode = function(code)
+    local record = state.submissionLedger[code]
+    if not record then return false end
+    if record.outcome == "pending" or record.outcome == "uncertain" then return true end
+    local generation = state.retypeReplay and state.retypeReplay.generation
+    return state.retypeSafety and record.outcome ~= "local" and record.replay ~= generation
+end
+state.persistSettings = function(immediate)
+    if not state.alive or state.closing or state.settingsRestoring or not engine then return end
+    local function writePreferences()
+        state.settingsJob = nil
+        if not state.alive or state.closing then return end
+        local value = engine:snapshot()
+        if engine.autoMode and engine.manualBeforeAuto then
+            local manual = engine.manualBeforeAuto
+            value.enabled, value.guess, value.partsMode = manual.enabled, manual.guess, manual.partsMode
+            value.partsModeBeforeGuess = manual.partsModeBeforeGuess
+        end
+        value.fpsBoost = state.fps and state.fps.enabled or false
+        value.sizeMode = state.sizeMode
+        value.showBackground = state.showBackground
+        value.adminAbuse = adminHelper and adminHelper:snapshot() or {}
+        local ok, reason = env.__nightfall_settings_store:save(value)
+        if gui and gui.Parent then
+            gui:SetAttribute("settings_saved", ok)
+            gui:SetAttribute("settings_save_status", reason)
+        end
+    end
+    if immediate then
+        if state.settingsJob then cancelJob(state.settingsJob) state.settingsJob = nil end
+        writePreferences()
+    elseif not state.settingsJob then state.settingsJob = after(0.2, writePreferences) end
+end
+state.routeAnnouncement = function(replayed, ...)
+    if not state.alive or not engine then return false end
+    local message, _, _, location, sender, _, remove = ...
+    if remove or location ~= "Top" or type(message) ~= "string" or tonumber(sender) ~= Config.SammyUserId then return false end
+    if not replayed then state.retypeSafety = false end
+    local plain = message:gsub("<[^>]*>", ""):gsub("&apos;", "'"):gsub("&amp;", "&")
+    local lower = plain:lower()
+    local codeMarker = lower:find("%f[%w_]use%s+code%f[^%w_]")
+        or lower:find("%f[%w_]code%s+is%f[^%w_]")
+    -- Only explicit code announcements or bare alphanumeric code parts
+    -- reach the redeemer.
+    if codeMarker or plain:match("^[A-Za-z0-9]+$") then return engine:receive(...) end
+    return false
+end
+state.retypeReplay = createRetypeReplay(Config, {
+    now = os.clock,
+    blocked = function()
+        return flight ~= nil or engine.pending ~= nil,
+            "A Game Request Is Still Pending"
+    end,
+    modeEnabled = function() return engine.enabled or engine.autoMode end,
+    beginBatch = function() state.retypeBatch, state.retypeSafety = true, true end,
+    resetCollections = function()
+        engine:clear(false)
+    end,
+    dispatch = function(...) state.routeAnnouncement(true, ...) end,
+    endBatch = function(ok)
+        state.retypeBatch = false
+        if ok then engine:wake() end
+        requestRefresh()
+    end,
+})
+connect(retypeButton.Activated, function()
+    ensureSetup()
+    local ok, reason = state.retypeReplay:run()
+    if not ok then engine.status = reason requestRefresh() end
+end)
+
+local announcementConnection
+local function bindNotificationRemote()
+    if not notification or type(notification.Start) ~= "function" then return false end
+    local ok, upvalues = pcall(debug.getupvalues, notification.Start)
+    if not ok then return false end
+    local found
+    for _, value in pairs(upvalues) do
+        if typeof(value) == "Instance" and value:IsA("RemoteEvent") and value:IsDescendantOf(ReplicatedStorage) then
+            if found and found ~= value then readyReason = "announcement event is ambiguous" return false end
+            found = value
+        end
+    end
+    if not found then return false end
+    if notificationRemote == found and announcementConnection and announcementConnection.Connected then return true end
+    if announcementConnection then announcementConnection:Disconnect() end
+    notificationRemote = found
+    announcementConnection = connect(found.OnClientEvent, function(...)
+        state.retypeReplay:capture(...)
+        state.routeAnnouncement(false, ...)
+    end)
+    gui:SetAttribute("announcement_remote", found:GetFullName())
+    connect(found.AncestryChanged, function()
+        if state.alive and not found:IsDescendantOf(ReplicatedStorage) and notificationRemote == found then
+            announcementConnection:Disconnect()
+            notificationRemote = nil
+            readyReason = "announcement event changed · reconnecting"
+            defer(function() bindNotificationRemote() engine:wake() end)
+        end
+    end)
+    return true
+end
+local function installResponses()
+    if state.responsesConnected then return end
+    local expectedSource = codesScript:GetFullName()
+    for _, name in ipairs({"Success", "Error"}) do
+        local original = notification[name]
+        if type(original) ~= "function" then error("notification response methods changed") end
+        local wrapper
+        wrapper = function(self, message, ...)
+            local caller = debug.info(2, "s")
+            local pending = flight
+            -- Only the actual CodesController response belongs to this attempt.
+            -- Normal notifications and other controllers are forwarded without collection.
+            if state.alive and pending and caller == expectedSource and not pending.box.Active then
+                local code, nativeMessage = pending.code, tostring(message or "")
+                local isSuccess = name == "Success"
+                flight = nil
+                local ok, err = pcall(pending.callback, isSuccess, nativeMessage)
+                if not ok then warn("Arclight: " .. tostring(err)) end
+            end
+            return original(self, message, ...)
+        end
+        notification[name] = wrapper
+        table.insert(state.restore, function() if notification[name] == wrapper then notification[name] = original end end)
+    end
+    state.responsesConnected = true
+end
+state.lifecycle = {
+    state = state, engine = engine, rep = ReplicatedStorage, refresh = refresh,
+    resolve = resolve, connect = connect, after = after, defer = defer,
+    bind = bindNotificationRemote, installResponses = installResponses,
+    refreshCodeObjects = refreshCodeObjects,
+}
+state.lifecycle.capable = function(c)
+    return type(firesignal) == "function" and type(getconnections) == "function"
+        and type(debug.getupvalues) == "function"
+end
+state.lifecycle.applyControllers = function(c)
+    codesScript, notification = c.codesScript, c.notification
+end
+state.lifecycle.applyFlags = function(c)
+    codesFlags = c.codesFlags
+end
+state.lifecycle.failCapability = function(c)
+    readyReason = "Executor Needs Firesignal, Getconnections And Debug.getupvalues"
+    c.engine.status = readyReason c.refresh()
+end
+state.lifecycle.failResponses = function(c, err)
+    c.engine.status = "Response Listener Unavailable"
+    gui:SetAttribute("error", tostring(err)) c.refresh()
+end
+state.lifecycle.finish = function(c)
+    if notificationRemote then readyReason = nil end
+    c.engine:wake() c.refresh()
+end
+state.lifecycle.controllers = function(c)
+    local controllers = c.rep:WaitForChild("Controllers", 15)
+    local noticeScript = controllers and controllers:WaitForChild("NotificationController", 15)
+    c.codesScript = controllers and controllers:WaitForChild("CodesController", 15)
+    if not c.state.alive then return false end
+    if not noticeScript or not c.codesScript then
+        c.engine.status = "Game Controllers Unavailable" c.refresh() return false
+    end
+    local ok, result = pcall(require, noticeScript)
+    if not c.state.alive then return false end
+    if not ok or type(result) ~= "table" then
+        c.engine.status = "Notification Controller Unavailable" c.refresh() return false
+    end
+    c.notification = result c.applyControllers(c)
+    return true
+end
+state.lifecycle.flags = function(c)
+    local flagsScript = c.resolve(c.rep, {"Shared", "Flags", "CodesFlags"})
+    if flagsScript then pcall(function() c.codesFlags = require(flagsScript) end) end
+    c.applyFlags(c)
+    if not c.codesFlags or not c.codesFlags.Enabled or not c.codesFlags.Enabled.Changed then return end
+    local function updateCodesEnabled()
+        local ok, value = pcall(function() return c.codesFlags.Enabled:Get() end)
+        codesEnabled = ok and value == true c.engine:wake()
+    end
+    c.connect(c.codesFlags.Enabled.Changed, updateCodesEnabled)
+    updateCodesEnabled()
+end
+state.lifecycle.announcement = function(c)
+    if c.bind() then return end
+    c.engine.status = "Waiting For The Announcement Event"
+    for retry = 1, 5 do
+        c.after(retry * 2, function()
+            if c.bind() then
+                c.engine.status = c.engine.enabled and "waiting for announcement..." or "auto redeem off"
+                c.refresh() c.engine:wake()
+            end
+        end)
+    end
+end
+state.lifecycle.network = function(c)
+    local netContainer = c.resolve(c.rep, {"Packages", "Net"})
+    if not netContainer then return end
+    c.connect(netContainer.ChildAdded, function(child)
+        if child:IsA("RemoteEvent") then c.defer(function() c.bind() c.engine:wake() end) end
+    end)
+end
+state.lifecycle.run = function(c)
+    if not c.capable(c) then c.failCapability(c) return end
+    if not c.controllers(c) then return end
+    c.flags(c)
+    local connected, err = pcall(c.installResponses)
+    if not connected then c.failResponses(c, err) return end
+    c.refreshCodeObjects()
+    c.announcement(c)
+    c.network(c)
+    c.finish(c)
+end
+local function setup()
+    return state.lifecycle.run(state.lifecycle)
+end
+local setupStarted = false
+ensureSetup = function()
+    if setupStarted or not state.alive then return end
+    setupStarted = true
+    defer(function()
+        local ok, err = pcall(setup)
+        if not ok then
+            gui:SetAttribute("error", tostring(err))
+            engine.status = "Connection Setup Failed"
+            refresh()
+        end
+        if not state.responsesConnected then setupStarted = false end
+    end)
+end
+content.Visible = not state.collapsed
+senderBody.Visible = not senderCollapsed
+fit(false)
+refresh()
+if saved.fpsBoost == true then state.fps:setEnabled(true) end
+if saved.adminAbuse and (saved.adminAbuse.antiRagdoll or saved.adminAbuse.lockPosition) then loadHelperRuntime() end
+if saved.adminAbuse and saved.adminAbuse.lockPosition then adminHelper:setLockPosition(true) end
+state.settingsRestoring = false
+state.persistSettings(true)
+ensureSetup() -- Capture recent trusted announcements even while the switches are off.
+animate(panel, {GroupTransparency = 0}, 0.28)
